@@ -1,8 +1,8 @@
 extends CanvasLayer
 ## Control panel for a PathTracer node. Built procedurally so every control is
 ## bound directly to an exported PathTracer property.
-## Keys: H = hide/show panel, Tab = path traced / rasterizer, R = reset,
-## P = save screenshot.
+## Keys: Esc = back to the start menu, H = hide/show panel, Tab = path traced /
+## rasterizer, R = reset, P = save screenshot.
 
 @export var path_tracer_path: NodePath
 
@@ -37,7 +37,7 @@ func _ready() -> void:
 	scroll.add_child(_box)
 
 	var title := Label.new()
-	title.text = "Path Tracer  (H: hide, Tab: raster, R: reset, P: PNG)"
+	title.text = "Path Tracer  (Esc: menu, H: hide, Tab: raster, R: reset, P: PNG)"
 	_box.add_child(title)
 	_progress = ProgressBar.new()
 	_progress.max_value = 1.0
@@ -207,3 +207,8 @@ func _unhandled_key_input(event: InputEvent) -> void:
 			pt.reset_accumulation()
 		KEY_P:
 			_save_screenshot()
+		KEY_ESCAPE:
+			const MENU := "res://path_tracing/menu/main_menu.tscn"
+			if ResourceLoader.exists(MENU):
+				Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+				get_tree().change_scene_to_file(MENU)
