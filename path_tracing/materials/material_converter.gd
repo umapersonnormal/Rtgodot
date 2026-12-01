@@ -1,14 +1,17 @@
 class_name PTMaterialConverter
 extends RefCounted
 ## Converts Godot materials into the GPU `Material` struct
-## (see shaders/include/scene_data.glslinc, 144 bytes, std430).
+## (see shaders/include/scene_data.glslinc, 160 bytes, std430).
 ##
 ## Supported sources:
 ##   - BaseMaterial3D (StandardMaterial3D / ORMMaterial3D): albedo_color,
 ##     albedo_texture, metallic (+texture/channel), roughness (+texture/channel),
 ##     metallic_specular, emission (+texture, operator, energy multiplier),
 ##     clearcoat, clearcoat_roughness, uv1_scale / uv1_offset, cull_mode
-##     (CULL_DISABLED => two-sided emission).
+##     (CULL_DISABLED => two-sided emission), transparency ALPHA_SCISSOR
+##     (alpha_scissor_threshold) and ALPHA_HASH (threshold 0.5) as an alpha
+##     cutout of albedo_color.a * albedo_texture.a, backlight (thin-surface
+##     diffuse transmission fraction, see bsdf.glslinc).
 ##   - PathTracingMaterial (extends StandardMaterial3D): all of the above plus
 ##     transmission, ior, absorption and scattering of the interior medium.
 ##   - Any material with metadata "path_tracing_material" holding a
@@ -16,9 +19,10 @@ extends RefCounted
 ##     whose arbitrary shader code cannot be evaluated by the path tracer).
 ## Anything else falls back to a neutral grey Lambertian material.
 
-const STRIDE := 144
+const STRIDE := 160
 const FLAG_TWO_SIDED_EMISSION := 1
 const FLAG_HAS_MEDIUM := 2
+const FLAG_ALPHA_CUTOUT := 4
 
 const DEFAULT_ALBEDO := Color(0.8, 0.8, 0.8)
 
@@ -57,10 +61,22 @@ static func pack(source: Material, textures: PTTextureRegistry, use_textures: bo
 	var uv_scale := Vector2.ONE
 	var uv_offset := Vector2.ZERO
 	var emission_tex_avg := 0.0
+	var alpha := 1.0
+	var alpha_cutoff := 0.0
+	var translucency := Color(0, 0, 0)
 
 	if mat is BaseMaterial3D:
 		var bm := mat as BaseMaterial3D
 		base = bm.albedo_color.srgb_to_linear()
+		alpha = bm.albedo_color.a
+		if bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR:
+			flags |= FLAG_ALPHA_CUTOUT
+			alpha_cutoff = bm.alpha_scissor_threshold
+		elif bm.transparency == BaseMaterial3D.TRANSPARENCY_ALPHA_HASH:
+			flags |= FLAG_ALPHA_CUTOUT
+			alpha_cutoff = 0.5
+		if bm.backlight_enabled:
+			translucency = bm.backlight.srgb_to_linear()
 		metallic = bm.metallic
 		roughness = bm.roughness
 		# Godot: F0 = 0.16 * specular^2 for dielectrics (Filament convention).
@@ -118,7 +134,7 @@ static func pack(source: Material, textures: PTTextureRegistry, use_textures: bo
 
 	var b := PackedByteArray()
 	b.resize(STRIDE)
-	_put4(b, 0, base.r, base.g, base.b, 1.0)
+	_put4(b, 0, base.r, base.g, base.b, alpha)
 	_put4(b, 16, emission.r, emission.g, emission.b, emission_energy)
 	_put4(b, 32, metallic, roughness, ior, transmission)
 	_put4(b, 48, clearcoat, clearcoat_roughness, anisotropy, power)
@@ -133,6 +149,7 @@ static func pack(source: Material, textures: PTTextureRegistry, use_textures: bo
 	b.encode_s32(120, emission_op)
 	b.encode_s32(124, flags)
 	_put4(b, 128, uv_scale.x, uv_scale.y, uv_offset.x, uv_offset.y)
+	_put4(b, 144, translucency.r, translucency.g, translucency.b, alpha_cutoff)
 	return {
 		"bytes": b,
 		"emission_power": power,

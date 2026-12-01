@@ -95,6 +95,27 @@ vec3 xform_normal(vec4 w2o[3], vec3 n) {
 	return w2o[0].xyz * n.x + w2o[1].xyz * n.y + w2o[2].xyz * n.z;
 }
 
+// Alpha cutout (Godot TRANSPARENCY_ALPHA_SCISSOR / ALPHA_HASH): a candidate
+// hit is discarded when the surface coverage alpha (albedo color alpha times
+// albedo texture alpha) is below the material threshold. Used for closest-hit
+// and shadow rays alike, so cut-out regions are fully transparent to light.
+bool alpha_rejected(uint mat_index, uvec3 vi, vec2 bc) {
+	int flags = materials[mat_index].tex_channel.w;
+	if ((flags & MAT_FLAG_ALPHA_CUTOUT) == 0) {
+		return false;
+	}
+	float a = materials[mat_index].base_color.a;
+	int layer = materials[mat_index].tex.x;
+	if (layer >= 0 && (fp.frame_info.z & FLAG_TEXTURES) != 0u) {
+		float b0 = 1.0 - bc.x - bc.y;
+		vec2 uv = vec2(b0 * vertices[2u * vi.x].w + bc.x * vertices[2u * vi.y].w + bc.y * vertices[2u * vi.z].w,
+				b0 * vertices[2u * vi.x + 1u].w + bc.x * vertices[2u * vi.y + 1u].w + bc.y * vertices[2u * vi.z + 1u].w);
+		vec4 uvt = materials[mat_index].uv_transform;
+		a *= textureLod(material_textures, vec3(uv * uvt.xy + uvt.zw, float(layer)), 0.0).a;
+	}
+	return a < materials[mat_index].translucency.w;
+}
+
 // Closest hit inside one BLAS. o/d are in object space; d is the world
 // direction transformed WITHOUT renormalization so t stays in world units.
 void traverse_blas(vec3 o, vec3 d, uvec4 info, uint inst, inout Hit hit) {
@@ -115,7 +136,8 @@ void traverse_blas(vec3 o, vec3 d, uvec4 info, uint inst, inout Hit hit) {
 				uvec4 tri = triangles[i];
 				float t;
 				vec2 bc;
-				if (intersect_triangle(o, d, vtx_pos(vb + tri.x), vtx_pos(vb + tri.y), vtx_pos(vb + tri.z), hit.t, t, bc)) {
+				if (intersect_triangle(o, d, vtx_pos(vb + tri.x), vtx_pos(vb + tri.y), vtx_pos(vb + tri.z), hit.t, t, bc) &&
+						!alpha_rejected(info.y + tri.w, tri.xyz + uvec3(vb), bc)) {
 					hit.t = t;
 					hit.inst = inst;
 					hit.prim = i;
@@ -173,7 +195,8 @@ bool occluded_blas(vec3 o, vec3 d, uvec4 info, float tmax) {
 				uvec4 tri = triangles[i];
 				float t;
 				vec2 bc;
-				if (intersect_triangle(o, d, vtx_pos(vb + tri.x), vtx_pos(vb + tri.y), vtx_pos(vb + tri.z), tmax, t, bc)) {
+				if (intersect_triangle(o, d, vtx_pos(vb + tri.x), vtx_pos(vb + tri.y), vtx_pos(vb + tri.z), tmax, t, bc) &&
+						!alpha_rejected(info.y + tri.w, tri.xyz + uvec3(vb), bc)) {
 					return true;
 				}
 			}

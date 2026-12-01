@@ -41,6 +41,10 @@ func _ready() -> void:
 		_test_sphere_light_plane,
 		_test_spot_light_cone,
 		_test_shadow,
+		_test_translucent_furnace,
+		_test_backlit_plane,
+		_test_alpha_cutout_shadow,
+		_test_alpha_cutout_furnace,
 		_test_sky_panorama,
 		_test_sky_baked,
 		_test_sky_hdri_file,
@@ -389,6 +393,85 @@ func _test_shadow() -> void:
 		var img := _pt.read_hdr_image()
 		var v := _mean_region(img, 0.45, 0.45, 0.55, 0.55).x
 		_report("hard shadow of an occluder (direct light only)", v < 1e-6, "radiance in umbra = %.7f" % v))
+
+
+# --------------------------------------------- translucency / alpha cutout ---
+
+func _leaf_material(albedo: float, backlight: float) -> StandardMaterial3D:
+	var m := _diffuse(albedo)
+	m.cull_mode = BaseMaterial3D.CULL_DISABLED
+	m.backlight_enabled = true
+	var bl := Color(backlight, backlight, backlight).linear_to_srgb()
+	m.backlight = bl
+	return m
+
+
+func _test_translucent_furnace() -> void:
+	# A thin translucent sheet in a uniform environment: reflected plus
+	# transmitted energy equals the albedo, from either side.
+	var geo := _new_case("translucent_furnace", 256, 8, Color(1, 1, 1), 1.0)
+	_camera().position = Vector3(0, 0.6, 1.0)
+	_camera().look_at(Vector3.ZERO)
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(4, 4)
+	_mesh(geo, pm, _leaf_material(0.8, 0.4), Transform3D.IDENTITY)
+	_wait(func() -> void:
+		var img := _pt.read_hdr_image()
+		_close("furnace thin translucent sheet (albedo 0.8, backlight 0.4): L = 0.8", _mean_region(img, 0.4, 0.4, 0.6, 0.6).x, 0.8, 0.02))
+
+
+func _test_backlit_plane() -> void:
+	# Directional light hitting the plane from BELOW, camera above: only
+	# diffuse transmission reaches the camera: L = a * backlight * energy.
+	var geo := _plane_scene("backlit", 0.5, 16)
+	var l := DirectionalLight3D.new()
+	l.light_energy = 1.5
+	l.rotation = Vector3(PI / 2, 0, 0) # -Z of the light points up (+Y)
+	geo.add_child(l)
+	(geo.get_child(0) as MeshInstance3D).material_override = _leaf_material(0.5, 0.6)
+	_wait(func() -> void:
+		var img := _pt.read_hdr_image()
+		_close("thin translucency, light from behind: L = a * backlight * E", _mean_region(img, 0.4, 0.4, 0.6, 0.6).x, 0.5 * 0.6 * 1.5, 0.01))
+
+
+func _cutout_material(alpha: float) -> StandardMaterial3D:
+	var m := _diffuse(0.5)
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA_SCISSOR
+	m.alpha_scissor_threshold = 0.5
+	var img := Image.create(8, 8, false, Image.FORMAT_RGBA8)
+	img.fill(Color(1, 1, 1, alpha))
+	m.albedo_texture = ImageTexture.create_from_image(img)
+	return m
+
+
+func _test_alpha_cutout_shadow() -> void:
+	# Same as the shadow test but the occluder is fully cut out (texture
+	# alpha 0): the plane must receive the unoccluded point light.
+	var geo := _plane_scene("cutout_shadow", 0.5, 16)
+	var l := OmniLight3D.new()
+	l.light_energy = 2.0
+	l.position = Vector3(0, 2.0, 0)
+	geo.add_child(l)
+	var b := BoxMesh.new()
+	b.size = Vector3(0.4, 0.05, 0.4)
+	_mesh(geo, b, _cutout_material(0.0), Transform3D(Basis.IDENTITY, Vector3(0, 1.0, 0)))
+	_wait(func() -> void:
+		var img := _pt.read_hdr_image()
+		_close("alpha-cutout occluder casts no shadow: L = a E / h^2", _mean_region(img, 0.45, 0.45, 0.55, 0.55).x, 0.5 * 2.0 / 4.0, 0.01))
+
+
+func _test_alpha_cutout_furnace() -> void:
+	# Opaque (alpha 1) vs cut out (alpha 0) sphere in a white furnace.
+	var geo := _new_case("cutout_furnace", 64, 8, Color(1, 1, 1), 1.0)
+	_camera().position = Vector3(0, 0, 3)
+	_camera().fov = 30
+	var sm := SphereMesh.new()
+	sm.radius = 0.6
+	sm.height = 1.2
+	_mesh(geo, sm, _cutout_material(0.0), Transform3D.IDENTITY)
+	_wait(func() -> void:
+		var img := _pt.read_hdr_image()
+		_close("fully cut-out sphere is invisible (L = environment = 1)", _mean_region(img, 0.45, 0.4, 0.55, 0.6).x, 1.0, 0.005))
 
 
 # ------------------------------------------------- environment orientation ---

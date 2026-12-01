@@ -13,6 +13,9 @@
 //   * Dielectric BSDF (reflection + refraction, exact Fresnel equations,
 //     Snell's law, total internal reflection), smooth or rough (GGX), ported
 //     from PBRT-v4 DielectricBxDF (Pharr, Jakob, Humphreys).
+//   * Thin-surface diffuse transmission (Godot "backlight"): of the diffuse
+//     albedo, a fraction `trn` is transmitted to the other side (Lambertian),
+//     the rest reflected: f_r = base (1 - trn) / pi, f_t = base trn / pi.
 //   * Clearcoat: extra GGX layer (ior 1.5, F0 = 0.04) that attenuates the
 //     layers below it by (1 - c F(wo))(1 - c F(wi)).
 // Masking-shadowing: Smith height-correlated G2 (Heitz 2014).
@@ -31,6 +34,7 @@ struct BsdfParams {
 	float clearcoat;
 	float cc_alpha;
 	vec3 emission;
+	vec3 trn; //        diffuse transmission fraction (thin translucent sheets)
 	vec3 f0; //         specular reflectance at normal incidence (metal/dielectric mix)
 	float f0_diel; //   dielectric F0 from ior
 	float w_diff;
@@ -197,6 +201,7 @@ BsdfParams make_bsdf(Material m, vec2 uv, bool use_textures) {
 	float ccr = clamp(m.coat.y, 0.0, 1.0);
 	b.cc_alpha = ccr * ccr;
 	b.emission = emission;
+	b.trn = clamp(m.translucency.rgb, vec3(0.0), vec3(1.0));
 	float r0 = (b.ior - 1.0) / (b.ior + 1.0);
 	b.f0_diel = r0 * r0;
 	b.f0 = mix(vec3(b.f0_diel), b.base, b.metallic);
@@ -208,6 +213,13 @@ BsdfParams make_bsdf(Material m, vec2 uv, bool use_textures) {
 	b.cc_delta = b.cc_alpha < DELTA_ALPHA;
 	b.two_sided_frame = b.w_trans <= 0.0;
 	return b;
+}
+
+// Probability of choosing transmission inside the diffuse lobe.
+float diffuse_transmit_prob(BsdfParams b) {
+	float lt = luminance(b.base * b.trn);
+	float lr = luminance(b.base * (1.0 - b.trn));
+	return (lt + lr) > 0.0 ? lt / (lt + lr) : 0.0;
 }
 
 bool bsdf_has_non_delta(BsdfParams b) {
@@ -299,12 +311,18 @@ vec3 bsdf_eval(BsdfParams b, vec3 wo, vec3 wi, out float pdf) {
 	vec4 p = lobe_probabilities(b, wo);
 	float cc_att = clearcoat_attenuation(b, wo, wi);
 	bool both_up = wo.z > 0.0 && wi.z > 0.0;
-	if (both_up) {
-		if (b.w_diff > 0.0) {
-			float fd = (1.0 - fresnel_dielectric(wo.z, b.ior)) * (1.0 - fresnel_dielectric(wi.z, b.ior));
-			f += cc_att * b.w_diff * fd * b.base * INV_PI;
-			pdf += p.x * wi.z * INV_PI;
+	if (wo.z > 0.0 && b.w_diff > 0.0 && wi.z != 0.0) {
+		float fd = (1.0 - fresnel_dielectric(wo.z, b.ior)) * (1.0 - fresnel_dielectric(abs(wi.z), b.ior));
+		float qt = diffuse_transmit_prob(b);
+		if (wi.z > 0.0) {
+			f += cc_att * b.w_diff * fd * b.base * (1.0 - b.trn) * INV_PI;
+			pdf += p.x * (1.0 - qt) * wi.z * INV_PI;
+		} else if (qt > 0.0) {
+			f += cc_att * b.w_diff * fd * b.base * b.trn * INV_PI;
+			pdf += p.x * qt * (-wi.z) * INV_PI;
 		}
+	}
+	if (both_up) {
 		if (b.w_spec > 0.0 && !b.spec_delta) {
 			float lp;
 			f += cc_att * b.w_spec * microfacet_reflection_eval(b.ior, b.base, b.metallic, b.alpha, wo, wi, lp);
@@ -359,6 +377,9 @@ bool bsdf_sample(BsdfParams b, vec3 wo, inout uint rng, out BsdfSample s) {
 
 	if (lobe == 0) {
 		s.wi = sample_cosine_hemisphere(u2);
+		if (uc < diffuse_transmit_prob(b)) {
+			s.wi.z = -s.wi.z; // diffuse transmission through a thin sheet
+		}
 	} else if (lobe == 1) {
 		if (b.spec_delta) {
 			s.wi = vec3(-wo.x, -wo.y, wo.z);
@@ -426,7 +447,7 @@ bool bsdf_sample(BsdfParams b, vec3 wo, inout uint rng, out BsdfSample s) {
 			s.etap = etap;
 		}
 	}
-	if (!s.is_transmission && (s.wi.z <= 0.0 || wo.z <= 0.0) && lobe != 2) {
+	if (lobe != 0 && lobe != 2 && (s.wi.z <= 0.0 || wo.z <= 0.0)) {
 		return false;
 	}
 	float pdf;

@@ -10,7 +10,7 @@ struct Instance {
 };
 
 struct Material {
-	vec4 base_color; //  rgb linear albedo, a = unused
+	vec4 base_color; //  rgb linear albedo, a = alpha (coverage, used with MAT_FLAG_ALPHA_CUTOUT)
 	vec4 emission; //    rgb emitted radiance (color * energy), w = emission energy multiplier
 	vec4 pbr; //         x = metallic, y = roughness, z = ior, w = transmission
 	vec4 coat; //        x = clearcoat, y = clearcoat roughness, z = HG anisotropy g, w = unused
@@ -19,6 +19,7 @@ struct Material {
 	ivec4 tex; //        x = albedo layer, y = roughness layer, z = metallic layer, w = emission layer (-1 = none)
 	ivec4 tex_channel; // x = roughness channel, y = metallic channel, z = emission operator, w = flags (MAT_FLAG_*)
 	vec4 uv_transform; // xy = uv scale, zw = uv offset
+	vec4 translucency; // rgb = diffuse transmission fraction (Godot "backlight"), w = alpha cutoff
 };
 
 struct Light {
@@ -48,6 +49,7 @@ struct LightEntry {
 
 #define MAT_FLAG_TWO_SIDED_EMISSION 1
 #define MAT_FLAG_HAS_MEDIUM 2
+#define MAT_FLAG_ALPHA_CUTOUT 4
 
 #define ENTRY_LIGHT 0u
 #define ENTRY_TRI 1u
