@@ -443,17 +443,17 @@ func render(ubo_bytes: PackedByteArray, params: Dictionary) -> void:
 	if use_rt:
 		if _rt_scene_dirty or not rd.uniform_set_is_valid(_rt_scene_set):
 			_rebuild_rt_scene_set()
-		# One raytracing list per sample: the render graph inserts the
-		# barrier between consecutive read-modify-write passes on frame_*.
-		for s in spp:
-			var rl := rd.raytracing_list_begin()
-			rd.raytracing_list_bind_raytracing_pipeline(rl, _rt_pipeline)
-			rd.raytracing_list_bind_uniform_set(rl, _rt_scene_set, 0)
-			rd.raytracing_list_bind_uniform_set(rl, _rt_frame_set, 1)
-			var pc := _push([s, spp, 0, 0])
-			rd.raytracing_list_set_push_constant(rl, pc, pc.size())
-			rd.raytracing_list_trace_rays(rl, 0, _rt_sbt, width, height, 1)
-			rd.raytracing_list_end()
+		# One dispatch traces all `spp` samples (the raygen shader loops):
+		# separate raytracing lists that read-modify-write frame_* were
+		# observed to race on Godot 4.7.2.
+		var rl := rd.raytracing_list_begin()
+		rd.raytracing_list_bind_raytracing_pipeline(rl, _rt_pipeline)
+		rd.raytracing_list_bind_uniform_set(rl, _rt_scene_set, 0)
+		rd.raytracing_list_bind_uniform_set(rl, _rt_frame_set, 1)
+		var pc := _push([0, spp, 0, 0])
+		rd.raytracing_list_set_push_constant(rl, pc, pc.size())
+		rd.raytracing_list_trace_rays(rl, 0, _rt_sbt, width, height, 1)
+		rd.raytracing_list_end()
 	var cl := rd.compute_list_begin()
 	if trace:
 		_cur = 1 - _cur # ping-pong: the previous history stays readable

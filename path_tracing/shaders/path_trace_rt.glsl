@@ -22,55 +22,52 @@ layout(location = 0) rayPayloadEXT RtPayload rt_payload;
 #include "include/lights.glslinc"
 #include "include/integrator.glslinc"
 
+// All samples of the frame are traced inside ONE trace_rays dispatch and
+// written once: consecutive raytracing lists that read-modify-write the same
+// image were not ordered on Godot 4.7.2 (measured: with 16 lists per frame
+// only one sample survived), so no cross-dispatch accumulation is done here.
 void main() {
 	ivec2 px = ivec2(gl_LaunchIDEXT.xy);
 	if (px.x >= int(fp.resolution.x) || px.y >= int(fp.resolution.y)) {
 		return;
 	}
-	uint seed = pcg_hash(uint(px.x) ^ pcg_hash(uint(px.y) ^ pcg_hash(fp.frame_info.x * 1024u + pc.sample_index)));
-	uint rng = seed;
-
-	// Sub-pixel jitter: box-filtered anti-aliasing through random sampling.
-	vec2 pixel_pos = vec2(px) + rnd2(rng);
-	vec3 p_near;
-	vec3 p_far;
-	camera_ray_points(pixel_pos, p_near, p_far);
-	vec3 ro;
-	vec3 rd;
-	if ((fp.frame_info.z & FLAG_ORTHOGONAL) != 0u) {
-		ro = p_near;
-		rd = normalize(p_far - p_near);
-	} else {
-		ro = fp.cam_pos.xyz;
-		rd = normalize(p_far - ro);
-		if ((fp.frame_info.z & FLAG_DOF) != 0u && fp.cam_pos.w > 0.0) {
-			// Thin lens model: aperture radius cam_pos.w, focus plane at
-			// prev_cam_pos.w along the camera's forward axis.
-			vec3 fwd = -normalize(fp.cam_to_world[2].xyz);
-			vec3 right = normalize(fp.cam_to_world[0].xyz);
-			vec3 up = normalize(fp.cam_to_world[1].xyz);
-			float t_focus = fp.prev_cam_pos.w / max(dot(rd, fwd), 1e-4);
-			vec3 focus = ro + rd * t_focus;
-			vec2 lens = sample_concentric_disk(rnd2(rng)) * fp.cam_pos.w;
-			ro = ro + right * lens.x + up * lens.y;
-			rd = normalize(focus - ro);
+	vec4 c = vec4(0.0);
+	vec4 nd = vec4(0.0);
+	vec4 al = vec4(0.0);
+	for (uint si = 0u; si < pc.sample_count; si++) {
+		uint rng = pcg_hash(uint(px.x) ^ pcg_hash(uint(px.y) ^ pcg_hash(fp.frame_info.x * 1024u + si)));
+		vec2 pixel_pos = vec2(px) + rnd2(rng);
+		vec3 p_near;
+		vec3 p_far;
+		camera_ray_points(pixel_pos, p_near, p_far);
+		vec3 ro;
+		vec3 rd;
+		if ((fp.frame_info.z & FLAG_ORTHOGONAL) != 0u) {
+			ro = p_near;
+			rd = normalize(p_far - p_near);
+		} else {
+			ro = fp.cam_pos.xyz;
+			rd = normalize(p_far - ro);
+			if ((fp.frame_info.z & FLAG_DOF) != 0u && fp.cam_pos.w > 0.0) {
+				vec3 fwd = -normalize(fp.cam_to_world[2].xyz);
+				vec3 right = normalize(fp.cam_to_world[0].xyz);
+				vec3 up = normalize(fp.cam_to_world[1].xyz);
+				float t_focus = fp.prev_cam_pos.w / max(dot(rd, fwd), 1e-4);
+				vec3 focus = ro + rd * t_focus;
+				vec2 lens = sample_concentric_disk(rnd2(rng)) * fp.cam_pos.w;
+				ro = ro + right * lens.x + up * lens.y;
+				rd = normalize(focus - ro);
+			}
 		}
-	}
-
-	PathAov aov;
-	vec3 L = trace_path(ro, rd, rng, aov);
-	if (any(isnan(L)) || any(isinf(L))) {
-		L = vec3(0.0); // numerical failure guard (should not happen)
-	}
-	float lum = luminance(L);
-
-	vec4 c = vec4(L, lum * lum);
-	vec4 nd = vec4(aov.normal, aov.depth);
-	vec4 al = vec4(aov.albedo, 1.0);
-	if (pc.sample_index > 0u) {
-		c += imageLoad(frame_color, px);
-		nd += imageLoad(frame_nd, px);
-		al += imageLoad(frame_albedo, px);
+		PathAov aov;
+		vec3 L = trace_path(ro, rd, rng, aov);
+		if (any(isnan(L)) || any(isinf(L))) {
+			L = vec3(0.0);
+		}
+		float lum = luminance(L);
+		c += vec4(L, lum * lum);
+		nd += vec4(aov.normal, aov.depth);
+		al += vec4(aov.albedo, 1.0);
 	}
 	imageStore(frame_color, px, c);
 	imageStore(frame_nd, px, nd);
