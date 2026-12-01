@@ -286,7 +286,28 @@ Todos executados neste ambiente: Godot 4.7.2 oficial + Vulkan/lavapipe em
 Xvfb (`godot --path . res://path_tracing/tests/test_runner.tscn`). As cenas
 são construídas em código para que o valor esperado seja conhecido.
 
-TEST_RESULTS_PLACEHOLDER
+**Resultado da última execução: 31 verificações, 0 falhas.**
+
+| Teste | Esperado | Obtido | Erro |
+|---|---|---|---|
+| BVH: travessia (layout exato da GPU) vs força bruta, 2 000 triângulos, 500 raios | 0 divergências | 0 divergências (13,7 nós visitados em média de 3 835) | — |
+| *White furnace*: esfera difusa albedo 0,8 em ambiente uniforme = 1 | 0,8 | 0,79941 | 0,07 % |
+| *White furnace*: vidro liso IOR 1,5 (conservação de energia) | 1 | 1,00000 | 0,00 % |
+| *White furnace*: espelho perfeito F0 = 1 | 1 | 1,00000 | 0,00 % |
+| *White furnace*: vidro rugoso (rugosidade 0,5) | ≤ 1 | 0,8867 | perda esperada (microfacetas de espalhamento simples) |
+| Luz pontual sobre plano difuso: `L = a·E/h²` | 0,44444 | 0,44444 | 0,00 % |
+| Luz esférica **só com amostragem de BSDF** (NEE desligado) | 0,44444 | 0,44639 | 0,44 % |
+| Luz esférica r = 0,3 (NEE + MIS) | 0,44444 | 0,44445 | 0,00 % |
+| Luz direcional: `L = a·E·cos θ` | 0,77942 | 0,77942 | 0,00 % |
+| Quad emissivo (NEE + MIS) vs fator de forma analítico | 0,35918 | 0,35989 | 0,20 % |
+| `AreaLight3D` vs fator de forma analítico | 0,37614 | 0,37920 | 0,81 % |
+| Spot no eixo / fora do cone | 0,99990 / 0 | 0,99968 / 0 | 0,02 % |
+| Sombra dura de um oclusor (umbra) | 0 | 0 | — |
+| Céu `PanoramaSkyMaterial` vs rasterizador (6 direções, com `sky_rotation` e energia) | raster | iguais (≤ 0,003) | — |
+| Céu por shader customizado via bake vs rasterizador (6 direções) | raster | iguais (≤ 0,002) | — |
+| Arquivo HDRI (EXR) vs rasterizador (2 direções) | raster | iguais (≤ 0,003) | — |
+| Convergência Monte Carlo: RMSE(16 spp)/RMSE(64 spp) | ≈ 1,96 | 2,048 | dentro da faixa 1,6–2,4 |
+
 
 Outros testes manuais/visuais executados:
 
@@ -298,9 +319,14 @@ Outros testes manuais/visuais executados:
 - Cena vazia (sem geometria): detectou-se e corrigiu-se um laço infinito na
   GPU causado por uma TLAS vazia (caixas "invertidas" ±∞ passam no *slab test*).
 
-Desempenho: **não medido em GPU real**. No llvmpipe (CPU, 4 núcleos) a
-Cornell Box (8 266 triângulos) a 480×270 leva ~7 s para 64 spp com 8 bounces;
-números de GPU por software não representam uma GPU física.
+Desempenho: **não medido em GPU real**. No llvmpipe (CPU, 4 núcleos):
+Cornell Box (8 266 triângulos, 8 bounces) a 640×360 levou 152 s para 1024 spp;
+cena complexa (28 110 triângulos, 33 instâncias, 4 luzes, 10 bounces) a
+640×360 levou 125 s para 512 spp. Números de GPU por software não representam
+uma GPU física.
+
+Comparação com o rasterizador do Godot (mesma cena, tecla `Tab`):
+![Raster do Godot](docs/images/cornell_godot_raster.png)
 
 ---
 
