@@ -127,6 +127,7 @@ var _env_key: Array = []
 var _env_retries := 0
 var _display_key: Array = []
 var _done_frames := 0
+var _frame_spp := 1
 var _history_valid := false
 var _init_requested := false
 var _stats_pending := false
@@ -385,6 +386,7 @@ func _process(_delta: float) -> void:
 	if environment_visible:
 		flags |= 128
 
+	_frame_spp = spp
 	var view_proj := proj * Projection(cam_xf.affine_inverse())
 	var ubo := _pack_frame_params(proj, cam_xf, _prev_view_proj if mode == AccumulateMode.TEMPORAL else view_proj,
 			_prev_cam_pos if mode == AccumulateMode.TEMPORAL else cam_xf.origin, size, flags)
@@ -495,7 +497,7 @@ func _pack_frame_params(proj: Projection, cam_xf: Transform3D, prev_vp: Projecti
 	_put4(b, 336, denoiser_sigma_luminance, denoiser_sigma_normal, denoiser_sigma_depth, float(temporal_max_history))
 	_put4u(b, 352, (frame_index + random_seed * 1000003) & 0x3FFFFF, max_bounces, flags, russian_roulette_start)
 	_put4u(b, 368, collector.entry_count, collector.light_count, 1 if env_map.mirror_u else 0, collector.instance_count)
-	_put4u(b, 384, debug_view, tonemapper, 0, 0)
+	_put4u(b, 384, debug_view, tonemapper, _frame_spp, 0)
 	return b
 
 
