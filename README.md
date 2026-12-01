@@ -322,7 +322,7 @@ Todos executados neste ambiente: Godot 4.7.2 oficial + Vulkan/lavapipe em
 Xvfb (`godot --path . res://path_tracing/tests/test_runner.tscn`). As cenas
 são construídas em código para que o valor esperado seja conhecido.
 
-**Resultado da última execução: 31 verificações, 0 falhas.**
+**Resultado da última execução: 35 verificações, 0 falhas.**
 
 | Teste | Esperado | Obtido | Erro |
 |---|---|---|---|
