@@ -66,8 +66,9 @@ Passos:
 1. Clone o repositório e abra `project.godot` no Godot 4.7.2. Na primeira
    abertura o editor importa os shaders `.glsl` (compilados para SPIR-V pelo
    importador `RDShaderFile`).
-2. Execute (F5). A cena principal é `res://path_tracing/demo/cornell_box.tscn`.
-   A cena complexa é `res://path_tracing/demo/complex_scene.tscn` (F6 com ela aberta).
+2. Execute (F5). Abre um **menu inicial** (`res://path_tracing/menu/main_menu.tscn`)
+   para escolher a Floresta, a Cornell Box ou a Cena complexa. Dentro de
+   qualquer cena, **Esc** volta ao menu.
 3. Câmera: botão direito do mouse + mover para olhar, **WASD** para andar,
    **Q/E** desce/sobe, **Shift** acelera.
 
