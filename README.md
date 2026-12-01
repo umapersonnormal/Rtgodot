@@ -222,10 +222,14 @@ Thread principal (_process)                         Thread de renderização (ca
   *compute list* usa-se `compute_list_add_barrier()`.
 - **BVH em software no compute shader** em vez do ray tracing por hardware:
   o Godot 4.7 expõe uma API **experimental** (`blas_create`, `tlas_create`,
-  `raytracing_pipeline_create`, `SUPPORTS_RAY_QUERY`), mas ela exige
-  `VK_KHR_ray_tracing_pipeline`/*ray query*, que o lavapipe não oferece.
-  Como nada pode ser afirmado sem ser executado, ficou de fora (ver
-  limitações). A BVH em compute roda em qualquer GPU com compute shaders.
+  `raytracing_pipeline_create`, `SUPPORTS_RAY_QUERY`) que usa os núcleos de
+  ray tracing da GPU (RT cores). Ela **não foi usada** nesta versão: a BVH em
+  compute roda em qualquer GPU com compute shaders, inclusive sem hardware de
+  ray tracing. *Correção*: uma versão anterior deste README dizia que o
+  lavapipe não oferecia ray tracing; isso não foi verificado na época e está
+  errado — o Mesa 25.2 lavapipe usado aqui expõe `VK_KHR_ray_tracing_pipeline`
+  e `VK_KHR_ray_query`, e o Godot 4.7.2 reporta
+  `SUPPORTS_RAYTRACING_PIPELINE = true` (e `SUPPORTS_RAY_QUERY = false`).
 - **Dois níveis (BLAS/TLAS)**: mover objetos só reconstrói a TLAS (dezenas de
   nós), nunca as BLAS. Índices das BLAS são locais à malha; cada instância
   carrega as bases (nó, triângulo, vértice), então concatenar malhas nos
@@ -377,8 +381,9 @@ Não implementado / não verificado (nada disto é anunciado como funcional):
 
 1. **Execução em GPU física não verificada**: apenas Vulkan via lavapipe.
    Direct3D 12 e Metal (também suportados pelo `RenderingDevice`) não foram testados.
-2. **Ray tracing por hardware** (API experimental do 4.7) não usado — não pode
-   ser testado aqui.
+2. **Ray tracing por hardware** (API experimental do 4.7) **não usado**: os RT
+   cores de placas RTX/RDNA2+/Arc ficam ociosos. A API está disponível e é
+   testável neste ambiente (ver Justificativas técnicas), mas não foi implementada.
 3. **Denoisers externos**: Intel Open Image Denoise (biblioteca C++, CPU/GPU)
    e NVIDIA OptiX (somente NVIDIA/CUDA) exigiriam uma GDExtension nativa e
    interoperação de memória (ou readback) entre o `RenderingDevice` e o
