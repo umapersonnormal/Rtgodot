@@ -116,6 +116,7 @@ bool alpha_rejected(uint mat_index, uvec3 vi, vec2 bc) {
 	return a < materials[mat_index].translucency.w;
 }
 
+#ifndef PT_HW_RT // software BVH traversal (compute path)
 // Closest hit inside one BLAS. o/d are in object space; d is the world
 // direction transformed WITHOUT renormalization so t stays in world units.
 void traverse_blas(vec3 o, vec3 d, uvec4 info, uint inst, inout Hit hit) {
@@ -333,6 +334,8 @@ bool trace_occluded(vec3 o, vec3 d, float tmax) {
 	}
 	return false;
 }
+
+#endif // PT_HW_RT
 
 // Wachter & Binder 2019, "A Fast and Robust Method for Avoiding
 // Self-Intersection", Ray Tracing Gems, chapter 6. `n` must be the geometric

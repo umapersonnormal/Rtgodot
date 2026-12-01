@@ -50,6 +50,21 @@ var device_name := ""
 
 var stats_callback: Callable
 
+# Hardware ray tracing (RT cores) through the experimental RenderingDevice API.
+const RT_SHADER_PATH := "res://path_tracing/shaders/path_trace_rt.glsl"
+var rt_ok := false
+var rt_error := ""
+var _rt_shader: RID
+var _rt_pipeline: RID
+var _rt_sbt: RID
+var _rt_range := 0
+var _rt_meshes: Dictionary = {} # mesh id -> {"vb", "ib", "blas"}
+var _tlas: RID
+var _tlas_cap := 0
+var _rt_scene_set: RID
+var _rt_frame_set: RID
+var _rt_scene_dirty := true
+
 const SCENE_BUFFERS := ["vertices", "triangles", "blas_nodes", "tlas_nodes", "instances", "materials", "lights", "emissive", "entries", "env_radiance", "env_cdf"]
 
 
@@ -94,8 +109,106 @@ func initialize() -> bool:
 		upload_buffer(name, z16)
 	var white := PackedByteArray([255, 255, 255, 255])
 	upload_textures([white], 1)
+	_init_rt()
 	ok = true
 	return true
+
+
+func _init_rt() -> void:
+	rt_ok = false
+	if not rd.has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE):
+		rt_error = "GPU/driver without ray tracing pipeline support"
+		return
+	var file := load(RT_SHADER_PATH) as RDShaderFile
+	if file == null or file.get_base_error() != "":
+		rt_error = "cannot load %s %s" % [RT_SHADER_PATH, file.get_base_error() if file else ""]
+		return
+	var spirv := file.get_spirv()
+	for st in [RenderingDevice.SHADER_STAGE_RAYGEN, RenderingDevice.SHADER_STAGE_MISS, RenderingDevice.SHADER_STAGE_CLOSEST_HIT, RenderingDevice.SHADER_STAGE_ANY_HIT]:
+		var err := spirv.get_stage_compile_error(st)
+		if err != "":
+			rt_error = "RT shader stage %d failed to compile:\n%s" % [st, err.left(3000)]
+			return
+	_rt_shader = rd.shader_create_from_spirv(spirv, "PathTracer_rt")
+	if not _rt_shader.is_valid():
+		rt_error = "shader_create_from_spirv failed for the RT shader"
+		return
+	var ps := RDPipelineShader.new()
+	ps.shader = _rt_shader
+	var hg := RDHitGroup.new()
+	hg.closest_hit_shader = ps
+	hg.any_hit_shader = ps
+	_rt_pipeline = rd.raytracing_pipeline_create([ps], [ps], [hg], 1)
+	if not _rt_pipeline.is_valid():
+		rt_error = "raytracing_pipeline_create failed"
+		return
+	_rt_sbt = rd.hit_sbt_create(_rt_pipeline, 1)
+	# One geometry per BLAS and SBT stride 1: every instance uses hit group 0.
+	_rt_range = rd.hit_sbt_range_alloc(_rt_sbt, 1)
+	rd.hit_sbt_range_update(_rt_sbt, _rt_range, 0, PackedInt32Array([0]))
+	rt_ok = true
+
+
+## Updates hardware acceleration structures. `meshes` (mesh id -> data from
+## PTSceneCollector.rt_mesh_data) may be empty when only transforms changed.
+func rt_update(meshes: Dictionary, mesh_ids: Array, instances: Array) -> void:
+	if not rt_ok:
+		return
+	var as_input := RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT
+	if not meshes.is_empty():
+		for id in _rt_meshes.keys():
+			if not mesh_ids.has(id):
+				_free_rt_mesh(_rt_meshes[id])
+				_rt_meshes.erase(id)
+		for id in mesh_ids:
+			if _rt_meshes.has(id) or not meshes.has(id):
+				continue
+			var d: Dictionary = meshes[id]
+			if d.is_empty():
+				continue
+			var vb := rd.vertex_buffer_create((d["positions"] as PackedByteArray).size(), d["positions"], as_input)
+			var ib := rd.index_buffer_create(d["index_count"], RenderingDevice.INDEX_BUFFER_FORMAT_UINT32, d["indices"], false, as_input)
+			var g := RDAccelerationStructureGeometry.new()
+			g.vertex_buffer = vb
+			g.vertex_format = RenderingDevice.DATA_FORMAT_R32G32B32_SFLOAT
+			g.vertex_stride = 12
+			g.vertex_count = d["vertex_count"]
+			g.index_buffer = ib
+			g.index_count = d["index_count"]
+			g.flags = 0 # not opaque: the any-hit shader performs the alpha cutout test
+			var blas := rd.blas_create([g], RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT)
+			rd.blas_build(blas)
+			_rt_meshes[id] = {"vb": vb, "ib": ib, "blas": blas}
+	var n := instances.size()
+	if not _tlas.is_valid() or n > _tlas_cap:
+		if _tlas.is_valid():
+			rd.free_rid(_tlas)
+		_tlas_cap = maxi(n, 1)
+		_tlas = rd.tlas_create(_tlas_cap, RenderingDevice.ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT)
+		_rt_scene_dirty = true
+	var list: Array[RDAccelerationStructureInstance] = []
+	for i in n:
+		var inst := RDAccelerationStructureInstance.new()
+		inst.blas = _rt_meshes[instances[i][0]]["blas"]
+		inst.transform = instances[i][1]
+		inst.id = i # gl_InstanceCustomIndexEXT = index in the instance buffer
+		inst.mask = 0xFF
+		inst.flags = RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT
+		inst.hit_sbt_range = _rt_range
+		list.append(inst)
+	if list.is_empty():
+		list.append(RDAccelerationStructureInstance.new()) # placeholder (null BLAS)
+	rd.tlas_build(_tlas, list)
+
+
+func _free_rt_mesh(m: Dictionary) -> void:
+	for k in ["blas", "ib", "vb"]:
+		if (m[k] as RID).is_valid():
+			rd.free_rid(m[k])
+
+
+func rt_ready() -> bool:
+	return rt_ok and _tlas.is_valid()
 
 
 ## Creates or updates a storage buffer. Buffers grow (never shrink) and a
@@ -171,6 +284,21 @@ func _rebuild_scene_set() -> void:
 	u.append(_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, [_sampler, _tex_array]))
 	_scene_set = rd.uniform_set_create(u, _shaders["path_trace"], 0)
 	_scene_set_dirty = false
+	_rt_scene_dirty = true
+
+
+func _rebuild_rt_scene_set() -> void:
+	if _rt_scene_set.is_valid() and rd.uniform_set_is_valid(_rt_scene_set):
+		rd.free_rid(_rt_scene_set)
+	var u: Array[RDUniform] = [_ubo_uniform()]
+	var b := 1
+	for name in SCENE_BUFFERS:
+		u.append(_uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, b, [_buffers[name]["rid"]]))
+		b += 1
+	u.append(_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, [_sampler, _tex_array]))
+	u.append(_uniform(RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, 13, [_tlas]))
+	_rt_scene_set = rd.uniform_set_create(u, _rt_shader, 0)
+	_rt_scene_dirty = false
 
 
 func _make_image(format: int, w: int, h: int) -> RID:
@@ -190,7 +318,7 @@ func _make_image(format: int, w: int, h: int) -> RID:
 
 
 func _free_targets() -> void:
-	var sets: Array[RID] = [_frame_set]
+	var sets: Array[RID] = [_frame_set, _rt_frame_set]
 	sets.append_array(_accum_sets)
 	sets.append_array(_denoise_sets)
 	sets.append_array(_display_sets)
@@ -235,6 +363,12 @@ func ensure_size(w: int, h: int) -> bool:
 		_image_uniform(1, _img["frame_nd"]),
 		_image_uniform(2, _img["frame_albedo"]),
 	], _shaders["path_trace"], 1)
+	if rt_ok:
+		_rt_frame_set = rd.uniform_set_create([
+			_image_uniform(0, _img["frame_color"]),
+			_image_uniform(1, _img["frame_nd"]),
+			_image_uniform(2, _img["frame_albedo"]),
+		], _rt_shader, 1)
 	for cur in 2:
 		var prev := 1 - cur
 		_accum_sets[cur] = rd.uniform_set_create([
@@ -305,17 +439,33 @@ func render(ubo_bytes: PackedByteArray, params: Dictionary) -> void:
 	var gy := (height + GROUP - 1) / GROUP
 	var trace: bool = params.get("trace", true)
 	var spp: int = params.get("spp", 1)
+	var use_rt: bool = trace and params.get("use_rt", false) and rt_ready()
+	if use_rt:
+		if _rt_scene_dirty or not rd.uniform_set_is_valid(_rt_scene_set):
+			_rebuild_rt_scene_set()
+		# One raytracing list per sample: the render graph inserts the
+		# barrier between consecutive read-modify-write passes on frame_*.
+		for s in spp:
+			var rl := rd.raytracing_list_begin()
+			rd.raytracing_list_bind_raytracing_pipeline(rl, _rt_pipeline)
+			rd.raytracing_list_bind_uniform_set(rl, _rt_scene_set, 0)
+			rd.raytracing_list_bind_uniform_set(rl, _rt_frame_set, 1)
+			var pc := _push([s, spp, 0, 0])
+			rd.raytracing_list_set_push_constant(rl, pc, pc.size())
+			rd.raytracing_list_trace_rays(rl, 0, _rt_sbt, width, height, 1)
+			rd.raytracing_list_end()
 	var cl := rd.compute_list_begin()
 	if trace:
 		_cur = 1 - _cur # ping-pong: the previous history stays readable
-		rd.compute_list_bind_compute_pipeline(cl, _pipelines["path_trace"])
-		rd.compute_list_bind_uniform_set(cl, _scene_set, 0)
-		rd.compute_list_bind_uniform_set(cl, _frame_set, 1)
-		for s in spp:
-			var pc := _push([s, spp, 0, 0])
-			rd.compute_list_set_push_constant(cl, pc, pc.size())
-			rd.compute_list_dispatch(cl, gx, gy, 1)
-			rd.compute_list_add_barrier(cl)
+		if not use_rt:
+			rd.compute_list_bind_compute_pipeline(cl, _pipelines["path_trace"])
+			rd.compute_list_bind_uniform_set(cl, _scene_set, 0)
+			rd.compute_list_bind_uniform_set(cl, _frame_set, 1)
+			for s in spp:
+				var pc := _push([s, spp, 0, 0])
+				rd.compute_list_set_push_constant(cl, pc, pc.size())
+				rd.compute_list_dispatch(cl, gx, gy, 1)
+				rd.compute_list_add_barrier(cl)
 		rd.compute_list_bind_compute_pipeline(cl, _pipelines["accumulate"])
 		rd.compute_list_bind_uniform_set(cl, _accum_sets[_cur], 0)
 		var pa := _push([float(spp), int(params.get("accumulate_mode", 1)), 0, 0])
@@ -366,6 +516,16 @@ func free_all() -> void:
 	_free_targets()
 	if _scene_set.is_valid() and rd.uniform_set_is_valid(_scene_set):
 		rd.free_rid(_scene_set)
+	if _rt_scene_set.is_valid() and rd.uniform_set_is_valid(_rt_scene_set):
+		rd.free_rid(_rt_scene_set)
+	if _tlas.is_valid():
+		rd.free_rid(_tlas)
+	for id in _rt_meshes:
+		_free_rt_mesh(_rt_meshes[id])
+	_rt_meshes.clear()
+	if _rt_shader.is_valid():
+		rd.free_rid(_rt_shader) # also frees the RT pipeline and its hit SBT
+	rt_ok = false
 	for name in _buffers:
 		rd.free_rid(_buffers[name]["rid"])
 	_buffers.clear()

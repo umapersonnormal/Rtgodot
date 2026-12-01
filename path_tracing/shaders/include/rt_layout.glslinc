@@ -1,0 +1,27 @@
+// =============================================================================
+// rt_layout.glslinc - bindings shared by every stage of path_trace_rt.glsl so
+// that all stages have identical (compatible) pipeline layouts.
+// set 0 = scene (same as path_trace.glsl) + TLAS at binding 13,
+// set 1 = per-frame images (same as path_trace.glsl).
+// =============================================================================
+
+layout(set = 0, binding = 13) uniform accelerationStructureEXT rt_tlas;
+
+layout(set = 1, binding = 0, rgba32f) uniform restrict image2D frame_color;
+layout(set = 1, binding = 1, rgba32f) uniform restrict image2D frame_nd;
+layout(set = 1, binding = 2, rgba16f) uniform restrict image2D frame_albedo;
+
+layout(push_constant, std430) uniform PushConstants {
+	uint sample_index;
+	uint sample_count;
+	uint pad0;
+	uint pad1;
+}
+pc;
+
+struct RtPayload {
+	float t; //    hit distance, < 0 on miss
+	uint inst; //  instance index (custom index)
+	uint prim; //  primitive index inside the BLAS
+	vec2 bc; //    barycentrics of vertices 1 and 2
+};

@@ -427,6 +427,39 @@ func _put_entry(b: PackedByteArray, k: int, kind: int, index: int, pmf: float, c
 	b.encode_float(o + 12, cdf)
 
 
+## Inputs for a hardware BLAS of a cached mesh: positions (12 bytes/vertex)
+## and uint32 local indices in the SAME triangle order as the software BLAS,
+## so gl_PrimitiveID indexes `triangles[]` directly.
+func rt_mesh_data(mesh_id: int) -> Dictionary:
+	var e: Dictionary = _blas_cache.get(mesh_id, {})
+	if e.is_empty():
+		return {}
+	if not e.has("rt"):
+		var tris: PackedInt32Array = e["tri_indices"]
+		var n: int = e["tri_count"]
+		var idx := PackedInt32Array()
+		idx.resize(n * 3)
+		for t in n:
+			idx[t * 3] = tris[t * 4]
+			idx[t * 3 + 1] = tris[t * 4 + 1]
+			idx[t * 3 + 2] = tris[t * 4 + 2]
+		var pos: PackedVector3Array = e["positions"]
+		e["rt"] = {"positions": pos.to_byte_array(), "indices": idx.to_byte_array(), "vertex_count": pos.size(), "index_count": n * 3}
+	return e["rt"]
+
+
+## Instances in GPU order (= instance custom index): [[mesh_id, Transform3D], ...]
+func rt_instances() -> Array:
+	var out: Array = []
+	for inst in _instances:
+		out.append([inst["mesh_id"], inst["xform"]])
+	return out
+
+
+func geometry_mesh_ids() -> Array:
+	return _geometry_key
+
+
 func _rebuild_geometry(mesh_ids: Array) -> void:
 	var v := PackedByteArray()
 	var t := PackedByteArray()

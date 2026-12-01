@@ -20,12 +20,16 @@ var _name := ""
 var _spp_override := 0
 var _only := ""
 var _cpu_done := false
+var _backend := "?"
+var _rt := true # hardware ray tracing when supported (--rt=0 forces the compute BVH)
 
 
 func _ready() -> void:
 	for a in OS.get_cmdline_user_args():
 		if a.begins_with("--only="):
 			_only = a.trim_prefix("--only=")
+		elif a.begins_with("--rt="):
+			_rt = a.trim_prefix("--rt=") == "1"
 		elif a.begins_with("--spp="):
 			_spp_override = int(a.trim_prefix("--spp="))
 	_tests = [
@@ -63,6 +67,7 @@ func _process(_delta: float) -> void:
 			_finish_case()
 			return
 		if _pt.accumulated_samples >= _pt.target_samples:
+			_backend = _pt.last_stats.get("backend", "?")
 			_check.call()
 			_finish_case()
 		return
@@ -88,7 +93,7 @@ func _summary() -> void:
 	for r in _results:
 		if not r[1]:
 			failed += 1
-	print("TESTS: %d checks, %d failed" % [_results.size(), failed])
+	print("TESTS: %d checks, %d failed (backend: %s)" % [_results.size(), failed, _backend])
 	get_tree().quit(0 if failed == 0 else 1)
 	set_process(false)
 
@@ -118,6 +123,7 @@ func _new_case(name: String, spp: int, bounces: int, env_color: Color, env_inten
 	_pt.denoiser_enabled = false
 	_pt.russian_roulette = true
 	_pt.firefly_clamp = 0.0
+	_pt.hardware_ray_tracing = _rt
 	var geo := Node3D.new()
 	geo.name = "Geo"
 	_current.add_child(geo)

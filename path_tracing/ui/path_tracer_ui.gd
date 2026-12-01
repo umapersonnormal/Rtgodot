@@ -47,6 +47,9 @@ func _ready() -> void:
 	_stats.add_theme_font_size_override("font_size", 12)
 	_box.add_child(_stats)
 
+	_section("Ray tracing backend")
+	_check("Hardware ray tracing (RT cores) if supported", "hardware_ray_tracing")
+
 	_section("Sampling")
 	_spin("Samples per pixel (target, 0 = inf)", "target_samples", 0, 1000000, 1)
 	_spin("Samples per frame", "samples_per_frame", 1, 64, 1)
@@ -184,7 +187,7 @@ func _on_stats(s: Dictionary) -> void:
 	txt += "Frame: %.1f ms   Accumulation: %s\n" % [s.get("frame_ms", 0.0), s.get("mode", "")]
 	txt += "Resolution: %dx%d\n" % [res.x, res.y]
 	txt += "Triangles: %d  Instances: %d  Lights: %d (entries %d)\n" % [s.get("triangles", 0), s.get("instances", 0), s.get("lights", 0), s.get("light_entries", 0)]
-	txt += "Environment: %s\nGPU: %s" % [s.get("environment", ""), s.get("device", "")]
+	txt += "Environment: %s\nGPU: %s\nBackend: %s" % [s.get("environment", ""), s.get("device", ""), s.get("backend", "")]
 	_stats.text = txt
 
 

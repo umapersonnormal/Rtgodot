@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dbaepp8u1gsjx"
+path="res://.godot/imported/path_trace_rt.glsl-d8fb89b0f6b4264c7656a6d884039095.res"
+
+[deps]
+
+source_file="res://path_tracing/shaders/path_trace_rt.glsl"
+dest_files=["res://.godot/imported/path_trace_rt.glsl-d8fb89b0f6b4264c7656a6d884039095.res"]
+
+[params]
+

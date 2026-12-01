@@ -44,6 +44,12 @@ enum AccumulateMode { RESET = 0, PROGRESSIVE = 1, TEMPORAL = 2 }
 ## Offset of the random sequence (different seeds give independent images).
 @export var random_seed: int = 0
 
+## Use the GPU's ray tracing hardware (RT cores on NVIDIA RTX, ray
+## accelerators on AMD RDNA2+, Intel Arc) through Godot's experimental
+## raytracing API when the device supports it. Falls back to the compute
+## shader BVH otherwise. Both produce the same image.
+@export var hardware_ray_tracing: bool = true
+
 @export_group("Resolution")
 ## Internal render resolution relative to the viewport.
 @export_range(0.05, 2.0, 0.05) var resolution_scale: float = 1.0
@@ -188,8 +194,12 @@ func _rt_upload(buffers: Dictionary) -> void:
 		if name == "textures":
 			var t: Dictionary = buffers[name]
 			renderer.upload_textures(t["layers"], t["size"])
-		else:
+		elif name != "rt":
 			renderer.upload_buffer(name, buffers[name])
+	if buffers.has("rt"):
+		# After the buffer uploads: the TLAS refers to the new instance order.
+		var r: Dictionary = buffers["rt"]
+		renderer.rt_update(r["meshes"], r["mesh_ids"], r["instances"])
 
 
 func _rt_render(size: Vector2i, ubo: PackedByteArray, params: Dictionary) -> void:
@@ -231,7 +241,7 @@ func _settings_signature() -> Array:
 	return [max_bounces, russian_roulette, russian_roulette_start, next_event_estimation,
 			multiple_importance_sampling, firefly_clamp, godot_light_falloff, use_textures,
 			texture_size, depth_of_field, aperture_radius, focus_distance, environment_visible,
-			temporal_accumulation]
+			temporal_accumulation, hardware_ray_tracing]
 
 
 func _environment_signature(env: Environment) -> Array:
@@ -318,6 +328,12 @@ func _process(_delta: float) -> void:
 		uploads["lights"] = collector.light_bytes
 		uploads["emissive"] = collector.emissive_bytes
 		uploads["entries"] = collector.entry_bytes
+	if renderer.rt_ok and (changes["geometry"] or changes["instances"]):
+		var meshes := {}
+		if changes["geometry"]:
+			for id in collector.geometry_mesh_ids():
+				meshes[id] = collector.rt_mesh_data(id)
+		uploads["rt"] = {"meshes": meshes, "mesh_ids": collector.geometry_mesh_ids(), "instances": collector.rt_instances()}
 	for k in changes:
 		if changes[k]:
 			reset = true
@@ -388,6 +404,7 @@ func _process(_delta: float) -> void:
 		"denoise_iterations": denoiser_iterations,
 		"denoise_blend": denoiser_strength,
 		"stats": want_stats,
+		"use_rt": hardware_ray_tracing and renderer.rt_ok,
 		"converged_threshold": 0.02,
 	}
 	# Once converged, only re-run the (cheap) denoise/display passes when a
@@ -424,6 +441,7 @@ func _process(_delta: float) -> void:
 	last_stats["frame_ms"] = _trace_time_ms
 	last_stats["status"] = status
 	last_stats["device"] = renderer.device_name
+	last_stats["backend"] = "hardware ray tracing (RT cores)" if hardware_ray_tracing and renderer.rt_ok else ("compute BVH (software)" + ("" if renderer.rt_ok else " - " + renderer.rt_error))
 	last_stats["environment"] = env_map.description
 	last_stats["mode"] = ["reset", "progressive", "temporal"][int(mode)]
 	stats_updated.emit(last_stats)
