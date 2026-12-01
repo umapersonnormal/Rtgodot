@@ -1,0 +1,235 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://path_tracing/core/path_tracer.gd" id="1_pt"]
+[ext_resource type="Script" path="res://path_tracing/materials/path_tracing_material.gd" id="2_ptmat"]
+[ext_resource type="Script" path="res://path_tracing/demo/fly_camera.gd" id="3_cam"]
+[ext_resource type="PackedScene" path="res://path_tracing/ui/path_tracer_ui.tscn" id="4_ui"]
+[ext_resource type="Texture2D" path="res://path_tracing/demo/textures/checker.png" id="5_checker"]
+[ext_resource type="Script" path="res://path_tracing/demo/ring_spawner.gd" id="6_ring"]
+[ext_resource type="Script" path="res://path_tracing/demo/rotator.gd" id="7_rot"]
+
+[sub_resource type="ProceduralSkyMaterial" id="Sky_mat"]
+
+[sub_resource type="Sky" id="Sky_1"]
+sky_material = SubResource("Sky_mat")
+
+[sub_resource type="Environment" id="Env_sky"]
+background_mode = 2
+sky = SubResource("Sky_1")
+ambient_light_source = 3
+
+[sub_resource type="StandardMaterial3D" id="Mat_ground"]
+albedo_texture = ExtResource("5_checker")
+roughness = 0.8
+uv1_scale = Vector3(8, 8, 8)
+
+[sub_resource type="StandardMaterial3D" id="Mat_gold"]
+albedo_color = Color(1, 0.78, 0.34, 1)
+metallic = 1.0
+roughness = 0.25
+
+[sub_resource type="StandardMaterial3D" id="Mat_copper"]
+albedo_color = Color(0.97, 0.66, 0.55, 1)
+metallic = 1.0
+roughness = 0.38
+
+[sub_resource type="StandardMaterial3D" id="Mat_mirror"]
+albedo_color = Color(0.98, 0.98, 0.98, 1)
+metallic = 1.0
+roughness = 0.0
+
+[sub_resource type="StandardMaterial3D" id="Mat_carpaint"]
+albedo_color = Color(0.7, 0.03, 0.05, 1)
+roughness = 0.45
+clearcoat_enabled = true
+clearcoat = 1.0
+clearcoat_roughness = 0.03
+
+[sub_resource type="StandardMaterial3D" id="Mat_plastic"]
+albedo_color = Color(0.85, 0.85, 0.9, 1)
+roughness = 0.3
+
+[sub_resource type="StandardMaterial3D" id="Mat_glass_frosted"]
+script = ExtResource("2_ptmat")
+transparency = 1
+albedo_color = Color(1, 1, 1, 0.35)
+roughness = 0.25
+pt_transmission = 1.0
+pt_ior = 1.5
+
+[sub_resource type="StandardMaterial3D" id="Mat_glass_green"]
+script = ExtResource("2_ptmat")
+transparency = 1
+albedo_color = Color(0.6, 1, 0.7, 0.3)
+roughness = 0.0
+pt_transmission = 1.0
+pt_ior = 1.52
+pt_absorption_color = Color(0.25, 0.75, 0.35, 1)
+pt_absorption_distance = 0.6
+
+[sub_resource type="StandardMaterial3D" id="Mat_jade"]
+script = ExtResource("2_ptmat")
+albedo_color = Color(0.7, 0.9, 0.75, 1)
+roughness = 0.15
+pt_transmission = 1.0
+pt_ior = 1.45
+pt_absorption_color = Color(0.55, 0.85, 0.6, 1)
+pt_absorption_distance = 0.5
+pt_scattering_color = Color(0.9, 0.95, 0.9, 1)
+pt_scattering_density = 8.0
+pt_scattering_anisotropy = 0.3
+
+[sub_resource type="StandardMaterial3D" id="Mat_neon"]
+script = ExtResource("2_ptmat")
+albedo_color = Color(0.1, 0.1, 0.1, 1)
+emission_enabled = true
+emission = Color(0.2, 0.9, 1, 1)
+emission_energy_multiplier = 6.0
+pt_two_sided_emission = true
+
+[sub_resource type="PlaneMesh" id="Mesh_ground"]
+material = SubResource("Mat_ground")
+size = Vector2(24, 24)
+
+[sub_resource type="TorusMesh" id="Mesh_torus"]
+material = SubResource("Mat_gold")
+inner_radius = 0.28
+outer_radius = 0.62
+rings = 96
+ring_segments = 48
+
+[sub_resource type="SphereMesh" id="Mesh_sphere_car"]
+material = SubResource("Mat_carpaint")
+radius = 0.6
+height = 1.2
+
+[sub_resource type="SphereMesh" id="Mesh_sphere_frosted"]
+material = SubResource("Mat_glass_frosted")
+radius = 0.5
+height = 1.0
+
+[sub_resource type="SphereMesh" id="Mesh_sphere_jade"]
+material = SubResource("Mat_jade")
+radius = 0.5
+height = 1.0
+
+[sub_resource type="CylinderMesh" id="Mesh_glass_block"]
+material = SubResource("Mat_glass_green")
+top_radius = 0.35
+bottom_radius = 0.35
+height = 1.4
+radial_segments = 96
+
+[sub_resource type="BoxMesh" id="Mesh_mirror"]
+material = SubResource("Mat_mirror")
+size = Vector3(2.2, 1.6, 0.06)
+
+[sub_resource type="CapsuleMesh" id="Mesh_capsule"]
+material = SubResource("Mat_copper")
+radius = 0.3
+height = 1.4
+
+[sub_resource type="SphereMesh" id="Mesh_small_sphere"]
+material = SubResource("Mat_plastic")
+radius = 0.15
+height = 0.3
+radial_segments = 24
+rings = 12
+
+[sub_resource type="TorusMesh" id="Mesh_neon"]
+material = SubResource("Mat_neon")
+inner_radius = 0.42
+outer_radius = 0.47
+rings = 64
+ring_segments = 12
+
+[node name="ComplexScene" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Env_sky")
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(0.9659, 0.0606, -0.2516, 0, 0.9722, 0.2341, 0.2588, -0.2262, 0.939, -1.6, 2.1, 5.6)
+fov = 50.0
+script = ExtResource("3_cam")
+
+[node name="Scene" type="Node3D" parent="."]
+
+[node name="Sun" type="DirectionalLight3D" parent="Scene"]
+transform = Transform3D(0.866, -0.3536, 0.3536, 0, 0.7071, 0.7071, -0.5, -0.6124, 0.6124, 0, 6, 0)
+light_color = Color(1, 0.95, 0.88, 1)
+light_energy = 1.6
+light_angular_distance = 0.5
+shadow_enabled = true
+
+[node name="SpotMagenta" type="SpotLight3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 0.5, 0.866, 0, -0.866, 0.5, 2.6, 2.6, 1.8)
+light_color = Color(1, 0.3, 0.8, 1)
+light_energy = 6.0
+light_size = 0.05
+spot_range = 10.0
+spot_angle = 22.0
+shadow_enabled = true
+
+[node name="WarmBulb" type="OmniLight3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2.4, 1.2, 1.2)
+light_color = Color(1, 0.62, 0.3, 1)
+light_energy = 2.0
+light_size = 0.12
+omni_range = 8.0
+omni_attenuation = 2.0
+shadow_enabled = true
+
+[node name="Softbox" type="AreaLight3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 0.2588, 0.9659, 0, -0.9659, 0.2588, 0.6, 3.2, -0.6)
+light_energy = 2.0
+area_size = Vector2(1.2, 0.8)
+
+[node name="Ground" type="MeshInstance3D" parent="Scene"]
+mesh = SubResource("Mesh_ground")
+
+[node name="GoldTorus" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 0.5, -0.866, 0, 0.866, 0.5, -0.2, 0.62, -0.4)
+mesh = SubResource("Mesh_torus")
+script = ExtResource("7_rot")
+
+[node name="CarPaintSphere" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.3, 0.6, 0.3)
+mesh = SubResource("Mesh_sphere_car")
+
+[node name="FrostedGlass" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.5, 0.5, 0.6)
+mesh = SubResource("Mesh_sphere_frosted")
+
+[node name="Jade" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.25, 0.5, 1.4)
+mesh = SubResource("Mesh_sphere_jade")
+
+[node name="GreenGlassBlock" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.9, 0.7, -1.6)
+mesh = SubResource("Mesh_glass_block")
+
+[node name="Mirror" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(0.866, 0, 0.5, 0, 1, 0, -0.5, 0, 0.866, 1.6, 0.8, -2.2)
+mesh = SubResource("Mesh_mirror")
+
+[node name="CopperCapsule" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2.6, 0.7, -0.6)
+mesh = SubResource("Mesh_capsule")
+
+[node name="NeonRing" type="MeshInstance3D" parent="Scene"]
+transform = Transform3D(1, 0, 0, 0, 0, -1, 0, 1, 0, -2.6, 0.55, -0.9)
+mesh = SubResource("Mesh_neon")
+
+[node name="SphereRing" type="MultiMeshInstance3D" parent="Scene"]
+script = ExtResource("6_ring")
+instance_mesh = SubResource("Mesh_small_sphere")
+
+[node name="PathTracer" type="Node" parent="."]
+script = ExtResource("1_pt")
+scene_root_path = NodePath("../Scene")
+target_samples = 4096
+max_bounces = 10
+
+[node name="PathTracerUI" parent="." instance=ExtResource("4_ui")]
+path_tracer_path = NodePath("../PathTracer")

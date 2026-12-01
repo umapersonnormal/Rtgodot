@@ -58,7 +58,9 @@ static func build(item_min: PackedVector3Array, item_max: PackedVector3Array, ce
 	var ninf := Vector3(-INF, -INF, -INF)
 
 	if n == 0:
-		# Empty tree: one leaf with an inverted box (never hit).
+		# Empty tree: a single dummy node. The shader never traverses it
+		# (it checks the instance count first); note that an inverted box
+		# would NOT be rejected by the min/max slab test.
 		node_min[0] = inf
 		node_max[0] = ninf
 		node_lf[0] = 0

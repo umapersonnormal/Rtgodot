@@ -41,6 +41,9 @@ func _ready() -> void:
 		_test_sphere_light_plane,
 		_test_spot_light_cone,
 		_test_shadow,
+		_test_sky_panorama,
+		_test_sky_baked,
+		_test_sky_hdri_file,
 		_test_convergence,
 	]
 
@@ -386,6 +389,114 @@ func _test_shadow() -> void:
 		var img := _pt.read_hdr_image()
 		var v := _mean_region(img, 0.45, 0.45, 0.55, 0.55).x
 		_report("hard shadow of an occluder (direct light only)", v < 1e-6, "radiance in umbra = %.7f" % v))
+
+
+# ------------------------------------------------- environment orientation ---
+# The background seen by camera rays must match Godot's own rasterized sky
+# (same direction mapping, rotation and energy). Raster and path traced
+# images are compared in linear space at the center of the view for several
+# view directions. Tonemapping is linear on both sides (Godot's default).
+
+const SKY_VIEWS := [[-45.0, 20.0], [-135.0, 20.0], [135.0, 20.0], [45.0, 20.0], [90.0, -30.0], [-90.0, 30.0]]
+
+
+func _sky_case(name: String, env: Environment, view: int) -> void:
+	_new_case(name, 4, 1, Color(0, 0, 0), 1.0)
+	_pt.environment_source = PTEnvironmentMap.Source.SCENE
+	_pt.show_path_traced = false # let the rasterized sky be visible for comparison
+	var cam := _camera()
+	cam.environment = env
+	cam.fov = 12
+	cam.rotation = Vector3(deg_to_rad(SKY_VIEWS[view][1]), deg_to_rad(SKY_VIEWS[view][0]), 0)
+
+
+func _sky_compare(name: String, view: int) -> void:
+	var raster := get_viewport().get_texture().get_image()
+	raster.convert(Image.FORMAT_RGBAF)
+	var r := _mean_region(raster, 0.45, 0.45, 0.55, 0.55)
+	var rl := Color(r.x, r.y, r.z).srgb_to_linear()
+	var p := _mean_region(_pt.read_hdr_image(), 0.45, 0.45, 0.55, 0.55)
+	var diff := (Vector3(rl.r, rl.g, rl.b) - p).abs()
+	var ok := diff.x < 0.03 and diff.y < 0.03 and diff.z < 0.03
+	_report("%s view yaw %.0f pitch %.0f" % [name, SKY_VIEWS[view][0], SKY_VIEWS[view][1]], ok, "raster %s path traced %s" % [str(Vector3(rl.r, rl.g, rl.b).snappedf(0.001)), str(p.snappedf(0.001))])
+
+
+func _make_quadrant_panorama() -> Texture2D:
+	var img := Image.create(256, 128, false, Image.FORMAT_RGBF)
+	var cols := [Color(0.6, 0.05, 0.05), Color(0.05, 0.6, 0.05), Color(0.05, 0.05, 0.6), Color(0.5, 0.5, 0.05)]
+	for y in 128:
+		for x in 256:
+			var c: Color = cols[x / 64]
+			if y >= 64:
+				c = c * 0.4
+			img.set_pixel(x, y, c)
+	return ImageTexture.create_from_image(img)
+
+
+func _test_sky_panorama(view: int = 0) -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	env.background_energy_multiplier = 1.25
+	var sky := Sky.new()
+	var mat := PanoramaSkyMaterial.new()
+	mat.panorama = _make_quadrant_panorama()
+	sky.sky_material = mat
+	env.sky = sky
+	env.sky_rotation = Vector3(0, deg_to_rad(10.0), 0)
+	_sky_case("sky_panorama", env, view)
+	# Rasterizer needs a few frames to render its sky; the PathTracer is told
+	# to accumulate a few frames anyway.
+	_pt.target_samples = 64
+	_pt.samples_per_frame = 4
+	_wait(func() -> void:
+		_sky_compare("PanoramaSkyMaterial (direct read) vs raster,", view)
+		if view + 1 < SKY_VIEWS.size():
+			_tests.push_front(_test_sky_panorama.bind(view + 1)))
+
+
+func _test_sky_baked(view: int = 0) -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	env.background_energy_multiplier = 1.5
+	var sky := Sky.new()
+	var mat := ShaderMaterial.new()
+	var sh := Shader.new()
+	# Asymmetric custom sky: forces RenderingServer.environment_bake_panorama().
+	sh.code = "shader_type sky;\nvoid sky() { COLOR = vec3(0.05) + 0.3 * vec3(max(EYEDIR.x, 0.0), max(EYEDIR.y, 0.0), max(-EYEDIR.z, 0.0)); }\n"
+	mat.shader = sh
+	sky.sky_material = mat
+	env.sky = sky
+	_sky_case("sky_baked", env, view)
+	_pt.target_samples = 64
+	_pt.samples_per_frame = 4
+	_wait(func() -> void:
+		_sky_compare("Custom sky shader (sky_bake_panorama) vs raster,", view)
+		if view + 1 < SKY_VIEWS.size():
+			_tests.push_front(_test_sky_baked.bind(view + 1)))
+
+
+func _test_sky_hdri_file(view: int = 0) -> void:
+	# Same panorama written to an EXR file and loaded through the HDRI path
+	# (Image.load_from_file); the rasterizer shows the in-memory panorama.
+	var tex := _make_quadrant_panorama()
+	var path := ProjectSettings.globalize_path("user://pt_test_env.exr")
+	tex.get_image().save_exr(path)
+	var env := Environment.new()
+	env.background_mode = Environment.BG_SKY
+	var sky := Sky.new()
+	var mat := PanoramaSkyMaterial.new()
+	mat.panorama = tex
+	sky.sky_material = mat
+	env.sky = sky
+	_sky_case("sky_hdri", env, view)
+	_pt.environment_source = PTEnvironmentMap.Source.HDRI_FILE
+	_pt.hdri_path = path
+	_pt.target_samples = 64
+	_pt.samples_per_frame = 4
+	_wait(func() -> void:
+		_sky_compare("HDRI file (EXR via Image.load_from_file) vs raster,", view)
+		if view + 1 < 2:
+			_tests.push_front(_test_sky_hdri_file.bind(view + 1)))
 
 
 # ------------------------------------------------------------ convergence ---

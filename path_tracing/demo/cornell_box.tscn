@@ -66,9 +66,9 @@ size = Vector3(0.05, 2.1, 2.1)
 material = SubResource("Mat_green")
 size = Vector3(0.05, 2.1, 2.1)
 
-[sub_resource type="BoxMesh" id="Box_light"]
+[sub_resource type="PlaneMesh" id="Box_light"]
 material = SubResource("Mat_light")
-size = Vector3(0.5, 0.01, 0.5)
+size = Vector2(0.5, 0.5)
 
 [sub_resource type="BoxMesh" id="Box_tall"]
 material = SubResource("Mat_white")
@@ -128,7 +128,7 @@ transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.025, 1, 0)
 mesh = SubResource("Box_right")
 
 [node name="CeilingLight" type="MeshInstance3D" parent="Geometry"]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.99, 0)
+transform = Transform3D(1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 1.995, 0)
 mesh = SubResource("Box_light")
 
 [node name="TallBox" type="MeshInstance3D" parent="Geometry"]

@@ -208,11 +208,13 @@ bool trace_closest(vec3 o, vec3 d, float tmax, out Hit hit) {
 	hit.inst = 0xFFFFFFFFu;
 	hit.prim = 0u;
 	hit.bc = vec2(0.0);
+	if (fp.counts.w == 0u) {
+		return false; // empty scene (the TLAS root would be a dummy node)
+	}
 	vec3 inv_d = safe_inverse(d);
 	uint stack[BVH_STACK_SIZE];
 	uint sp = 0u;
 	uint node = 0u;
-	// Root box test: empty scenes upload a root with an empty (inverted) box.
 	if (intersect_aabb(o, inv_d, tlas_nodes[0].xyz, tlas_nodes[1].xyz, tmax) >= RAY_TMAX) {
 		return false;
 	}
@@ -262,6 +264,9 @@ bool trace_closest(vec3 o, vec3 d, float tmax, out Hit hit) {
 }
 
 bool trace_occluded(vec3 o, vec3 d, float tmax) {
+	if (fp.counts.w == 0u) {
+		return false;
+	}
 	vec3 inv_d = safe_inverse(d);
 	if (intersect_aabb(o, inv_d, tlas_nodes[0].xyz, tlas_nodes[1].xyz, tmax) >= RAY_TMAX) {
 		return false;

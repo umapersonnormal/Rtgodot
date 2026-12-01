@@ -67,6 +67,18 @@ func _process(_delta: float) -> void:
 		push_error("capture: timeout")
 		get_tree().quit(3)
 		return
+	if _args.has("orbit") and _frames <= int(_args.get("orbit_frames", "30")):
+		# Orbit the camera around the Y axis to exercise temporal reprojection.
+		var cam := get_viewport().get_camera_3d()
+		var pivot := Vector3(0, 1, 0)
+		var xf := cam.global_transform
+		xf.origin = pivot + (xf.origin - pivot).rotated(Vector3.UP, deg_to_rad(float(_args["orbit"])))
+		cam.global_transform = xf.looking_at(pivot, Vector3.UP)
+		if _frames == int(_args.get("orbit_frames", "30")):
+			var out2: String = _args.get("out", "/tmp/capture.png")
+			get_viewport().get_texture().get_image().save_png(out2.replace(".png", "_moving.png"))
+			print("CAPTURE_MOVING mode=%s samples=%d" % [_pt.last_stats.get("mode", ""), _pt.accumulated_samples])
+		return
 	if _pt.accumulated_samples >= _pt.target_samples and _pt.target_samples > 0:
 		_done_frames += 1
 		# Wait a few frames so the last dispatch is displayed.

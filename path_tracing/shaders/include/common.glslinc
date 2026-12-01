@@ -44,7 +44,7 @@ layout(set = 0, binding = 0, std140) uniform FrameParamsBlock {
 	vec4 light_params; //     x = environment selection pmf, y = total light power, z = firefly clamp (0 = off), w = exposure (linear multiplier)
 	vec4 filter_params; //    x = denoise luminance sigma, y = normal power, z = depth sigma, w = max temporal history
 	uvec4 frame_info; //      x = frame seed, y = max bounces, z = flags, w = russian roulette start depth
-	uvec4 counts; //          x = light entry count, y = analytic light count, z = environment u-mirror flag, w = unused
+	uvec4 counts; //          x = light entry count, y = analytic light count, z = environment u-mirror flag, w = instance count
 	uvec4 view_params; //     x = debug view, y = tonemapper, z = unused, w = unused
 }
 fp;

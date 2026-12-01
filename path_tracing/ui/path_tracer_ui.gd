@@ -55,7 +55,7 @@ func _ready() -> void:
 	_check("Next event estimation", "next_event_estimation")
 	_check("Multiple importance sampling", "multiple_importance_sampling")
 	_slider("Firefly clamp (0 = off, biased)", "firefly_clamp", 0.0, 100.0, 0.5)
-	_check("Progressive / temporal reprojection", "temporal_accumulation")
+	_check("Temporal reprojection (camera motion)", "temporal_accumulation")
 
 	_section("Resolution")
 	_slider("Resolution scale", "resolution_scale", 0.1, 2.0, 0.05)

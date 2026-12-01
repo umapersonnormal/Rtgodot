@@ -22,12 +22,16 @@ var mirror_u: bool = false
 var rotation: Basis = Basis.IDENTITY # world direction -> map direction
 var average_luminance: float = 0.0
 var description: String = ""
+## True when a sky bake returned an all-black image (sky not rendered yet).
+var pending_bake: bool = false
 
 
 ## Builds the map. `env` may be null. Returns true when the map is non-black.
 func build(source: int, env: Environment, color: Color, hdri_path: String, intensity: float, max_width: int) -> bool:
 	mirror_u = false
+	pending_bake = false
 	rotation = Basis.IDENTITY
+	var baked := false
 	var img: Image = null
 	var scale := intensity
 	match source:
@@ -71,11 +75,19 @@ func build(source: int, env: Environment, color: Color, hdri_path: String, inten
 						description = "PanoramaSkyMaterial"
 					else:
 						# Any other sky (ProceduralSkyMaterial, PhysicalSkyMaterial,
-						# custom sky shaders): let Godot render its radiance map.
+						# custom sky shaders): read back the radiance map Godot
+						# rendered for this sky. Measured on 4.7.2 with a constant
+						# sky of value c and background_energy_multiplier E:
+						#   rasterized background      = c * E
+						#   sky_bake_panorama(sky, 1)  = c * E   (used here)
+						#   environment_bake_panorama  = c * E^2 (E applied twice)
+						# The radiance map only exists once the sky has been
+						# rendered at least once; until then the bake is black
+						# and `pending_bake` asks the caller to retry.
 						var w := maxi(max_width, MIN_W)
-						img = RenderingServer.environment_bake_panorama(env.get_rid(), false, Vector2i(w, w / 2))
+						img = RenderingServer.sky_bake_panorama(env.sky.get_rid(), 1.0, false, Vector2i(w, w / 2))
 						mirror_u = true # copy.glsl writes the panorama with x negated
-						scale *= bg
+						baked = true
 						description = "baked sky (%s)" % sm.get_class() if sm != null else "baked sky"
 				_:
 					_build_constant(Color(0, 0, 0))
@@ -93,7 +105,10 @@ func build(source: int, env: Environment, color: Color, hdri_path: String, inten
 	if img.get_width() > max_width:
 		img.resize(max_width, maxi(max_width / 2, 1), Image.INTERPOLATE_BILINEAR)
 	_build_from_image(img, scale)
-	return _finish()
+	var non_black := _finish()
+	if baked and not non_black:
+		pending_bake = true
+	return non_black
 
 
 func _build_constant(c: Color) -> void:

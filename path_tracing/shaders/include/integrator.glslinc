@@ -14,6 +14,11 @@
 //     (PBRT-v3 HomogeneousMedium).
 // =============================================================================
 
+// Medium scattering events do not consume the surface bounce budget (dense
+// media need many events); this cap only guarantees termination when Russian
+// roulette is disabled.
+#define MAX_VOLUME_EVENTS 256u
+
 struct SurfaceInfo {
 	vec3 p; //        world position
 	vec3 ng; //       geometric normal, oriented "outward" (agreeing with vertex normals)
@@ -96,7 +101,9 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out PathAov aov) {
 	vec3 prev_p = ro;
 	int medium = -1; // material index of the participating medium we are in
 
-	for (uint depth = 0u;; depth++) {
+	uint depth = 0u; //         surface scattering events
+	uint volume_events = 0u; // medium scattering events (separate budget)
+	while (true) {
 		Hit hit;
 		bool found = trace_closest(ro, rd, RAY_TMAX, hit);
 		float t_scene = found ? hit.t : RAY_TMAX;
@@ -120,13 +127,14 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out PathAov aov) {
 					float pdf = (pdfv.x + pdfv.y + pdfv.z) / 3.0;
 					beta *= ss * tr / max(pdf, 1e-12);
 					vec3 p = ro + rd * t;
-					if (depth >= max_bounces) {
+					volume_events++;
+					if (volume_events >= MAX_VOLUME_EVENTS) {
 						break;
 					}
 					rd = sample_hg(rd, mm.coat.z, rnd2(rng)); // weight phase/pdf == 1
 					ro = p;
 					full_weight = true; // no NEE at medium vertices (boundaries refract)
-					if (use_rr && depth >= fp.frame_info.w) {
+					if (use_rr && depth + volume_events >= fp.frame_info.w) {
 						float q = clamp(max3(beta), 0.05, 1.0);
 						if (rnd(rng) > q) {
 							break;
@@ -270,6 +278,7 @@ vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out PathAov aov) {
 			}
 			beta /= q;
 		}
+		depth++;
 	}
 	return L;
 }

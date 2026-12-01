@@ -118,6 +118,9 @@ var _prev_view_proj := Projection()
 var _prev_cam_pos := Vector3.ZERO
 var _settings_key: Array = []
 var _env_key: Array = []
+var _env_retries := 0
+var _display_key: Array = []
+var _done_frames := 0
 var _history_valid := false
 var _init_requested := false
 var _stats_pending := false
@@ -285,6 +288,12 @@ func _process(_delta: float) -> void:
 	if env_key != _env_key:
 		_env_key = env_key
 		env_map.build(environment_source, env, environment_color, hdri_path, environment_intensity, environment_resolution)
+		if env_map.pending_bake and _env_retries < 120:
+			# Godot has not rendered this sky yet: retry on the next frames.
+			_env_retries += 1
+			_env_key = []
+		else:
+			_env_retries = 0
 		collector.set_environment_luminance(env_map.average_luminance)
 		uploads["env_radiance"] = env_map.radiance_bytes()
 		uploads["env_cdf"] = env_map.cdf_bytes()
@@ -381,7 +390,14 @@ func _process(_delta: float) -> void:
 		"stats": want_stats,
 		"converged_threshold": 0.02,
 	}
-	RenderingServer.call_on_render_thread(_rt_render.bind(size, ubo, params))
+	# Once converged, only re-run the (cheap) denoise/display passes when a
+	# display setting changes.
+	var display_key := [exposure_ev, tonemapper, debug_view, denoiser_enabled, denoiser_strength,
+			denoiser_iterations, denoiser_sigma_luminance, denoiser_sigma_normal, denoiser_sigma_depth]
+	if not done or display_key != _display_key or _done_frames < 3:
+		RenderingServer.call_on_render_thread(_rt_render.bind(size, ubo, params))
+	_display_key = display_key
+	_done_frames = _done_frames + 1 if done else 0
 
 	if not done:
 		frame_index += 1
@@ -460,7 +476,7 @@ func _pack_frame_params(proj: Projection, cam_xf: Transform3D, prev_vp: Projecti
 	_put4(b, 320, collector.env_pmf, collector.total_power, firefly_clamp, pow(2.0, exposure_ev))
 	_put4(b, 336, denoiser_sigma_luminance, denoiser_sigma_normal, denoiser_sigma_depth, float(temporal_max_history))
 	_put4u(b, 352, (frame_index + random_seed * 1000003) & 0x3FFFFF, max_bounces, flags, russian_roulette_start)
-	_put4u(b, 368, collector.entry_count, collector.light_count, 1 if env_map.mirror_u else 0, 0)
+	_put4u(b, 368, collector.entry_count, collector.light_count, 1 if env_map.mirror_u else 0, collector.instance_count)
 	_put4u(b, 384, debug_view, tonemapper, 0, 0)
 	return b
 

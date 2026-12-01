@@ -260,6 +260,12 @@ int intersect_emitters(vec3 o, vec3 d, float tmax, out float t_hit) {
 		Light l = lights[i];
 		uint type = uint(l.pos_type.w);
 		if ((type == LIGHT_POINT || type == LIGHT_SPOT) && l.dir_radius.w > 0.0) {
+			// A spot sphere emits nothing towards receivers outside its cone;
+			// like for shadow rays (which ignore analytic emitters) it is then
+			// treated as transparent instead of as a black occluder.
+			if (type == LIGHT_SPOT && spot_factor(l, normalize(o - l.pos_type.xyz)) <= 0.0) {
+				continue;
+			}
 			float t = intersect_sphere(o, d, l.pos_type.xyz, l.dir_radius.w);
 			if (t > 0.0 && t < t_hit) {
 				t_hit = t;
