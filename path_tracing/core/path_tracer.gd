@@ -48,7 +48,7 @@ enum AccumulateMode { RESET = 0, PROGRESSIVE = 1, TEMPORAL = 2 }
 ## accelerators on AMD RDNA2+, Intel Arc) through Godot's experimental
 ## raytracing API when the device supports it. Falls back to the compute
 ## shader BVH otherwise. Both produce the same image.
-@export var hardware_ray_tracing: bool = true
+@export var hardware_ray_tracing: bool = false # EXPERIMENTAL: not validated yet, see README
 
 @export_group("Resolution")
 ## Internal render resolution relative to the viewport.
