@@ -1,0 +1,324 @@
+// =============================================================================
+// intersection.glslinc - ray/primitive tests and two-level BVH traversal.
+//
+// Acceleration structure: one BLAS per unique Godot Mesh (object space, built
+// on the CPU with a binned SAH builder) and one TLAS over all instances
+// (rebuilt on the CPU only when transforms change). Nodes are 32 bytes:
+//   node[2i+0] = (aabb_min.xyz, uintBitsToFloat(left_child_or_first_item))
+//   node[2i+1] = (aabb_max.xyz, uintBitsToFloat(item_count))
+// item_count > 0 marks a leaf. Children of an interior node are stored
+// consecutively (left, left + 1), as in J. Bikker, "How to build a BVH" (2022).
+// =============================================================================
+
+#define BVH_STACK_SIZE 64
+
+struct Hit {
+	float t;
+	uint inst;
+	uint prim;
+	vec2 bc; // barycentrics of vertex 1 and vertex 2
+};
+
+vec3 safe_inverse(vec3 d) {
+	// Avoid infinities/NaNs in the slab test for axis-parallel rays.
+	const float eps = 1e-12;
+	vec3 dd = vec3(abs(d.x) > eps ? d.x : (d.x >= 0.0 ? eps : -eps),
+			abs(d.y) > eps ? d.y : (d.y >= 0.0 ? eps : -eps),
+			abs(d.z) > eps ? d.z : (d.z >= 0.0 ? eps : -eps));
+	return 1.0 / dd;
+}
+
+// Slab test (Kay & Kajiya 1986). Returns the entry distance or RAY_TMAX when
+// missed. The exit distance is enlarged by 1 + 2*gamma(3) as recommended by
+// Ize 2013 ("Robust BVH Ray Traversal") to avoid false misses due to rounding.
+float intersect_aabb(vec3 o, vec3 inv_d, vec3 bmin, vec3 bmax, float tmax) {
+	vec3 t0 = (bmin - o) * inv_d;
+	vec3 t1 = (bmax - o) * inv_d;
+	vec3 tsmall = min(t0, t1);
+	vec3 tbig = max(t0, t1);
+	float tnear = max(max(tsmall.x, tsmall.y), max(tsmall.z, 0.0));
+	float tfar = min(min(tbig.x, tbig.y), tbig.z) * 1.00000036;
+	tfar = min(tfar, tmax);
+	return tnear <= tfar ? tnear : RAY_TMAX;
+}
+
+// Moller & Trumbore 1997, "Fast, Minimum Storage Ray/Triangle Intersection".
+// `d` does not need to be normalized; t is expressed in units of |d|.
+bool intersect_triangle(vec3 o, vec3 d, vec3 p0, vec3 p1, vec3 p2, float tmax, out float t, out vec2 bc) {
+	vec3 e1 = p1 - p0;
+	vec3 e2 = p2 - p0;
+	vec3 pvec = cross(d, e2);
+	float det = dot(e1, pvec);
+	if (abs(det) < 1e-20) {
+		return false; // ray parallel to the plane or degenerate triangle
+	}
+	float inv_det = 1.0 / det;
+	vec3 tvec = o - p0;
+	float u = dot(tvec, pvec) * inv_det;
+	if (u < 0.0 || u > 1.0) {
+		return false;
+	}
+	vec3 qvec = cross(tvec, e1);
+	float v = dot(d, qvec) * inv_det;
+	if (v < 0.0 || u + v > 1.0) {
+		return false;
+	}
+	t = dot(e2, qvec) * inv_det;
+	if (t <= 0.0 || t >= tmax) {
+		return false;
+	}
+	bc = vec2(u, v);
+	return true;
+}
+
+vec3 vtx_pos(uint i) {
+	return vertices[2u * i].xyz;
+}
+
+// BLAS data is stored with mesh-local indices (child/first-item indices of
+// nodes, vertex indices of triangles); each instance carries the base offsets
+// of its BLAS inside the shared buffers: info.x = node base, info.z = triangle
+// base, info.w = vertex base. This way meshes can be appended to the GPU
+// buffers without re-indexing on the CPU.
+
+vec3 xform_point(vec4 rows[3], vec3 p) {
+	return vec3(dot(rows[0].xyz, p) + rows[0].w, dot(rows[1].xyz, p) + rows[1].w, dot(rows[2].xyz, p) + rows[2].w);
+}
+
+vec3 xform_dir(vec4 rows[3], vec3 v) {
+	return vec3(dot(rows[0].xyz, v), dot(rows[1].xyz, v), dot(rows[2].xyz, v));
+}
+
+// Transforms a normal with the inverse transpose of object->world, which is the
+// transpose of the stored world->object 3x3 block.
+vec3 xform_normal(vec4 w2o[3], vec3 n) {
+	return w2o[0].xyz * n.x + w2o[1].xyz * n.y + w2o[2].xyz * n.z;
+}
+
+// Closest hit inside one BLAS. o/d are in object space; d is the world
+// direction transformed WITHOUT renormalization so t stays in world units.
+void traverse_blas(vec3 o, vec3 d, uvec4 info, uint inst, inout Hit hit) {
+	vec3 inv_d = safe_inverse(d);
+	uint nb_base = info.x;
+	uint tri_base = info.z;
+	uint vb = info.w;
+	uint stack[BVH_STACK_SIZE];
+	uint sp = 0u;
+	uint node = nb_base;
+	while (true) {
+		vec4 na = blas_nodes[2u * node];
+		vec4 nb = blas_nodes[2u * node + 1u];
+		uint count = floatBitsToUint(nb.w);
+		uint first = floatBitsToUint(na.w);
+		if (count > 0u) {
+			for (uint i = tri_base + first; i < tri_base + first + count; i++) {
+				uvec4 tri = triangles[i];
+				float t;
+				vec2 bc;
+				if (intersect_triangle(o, d, vtx_pos(vb + tri.x), vtx_pos(vb + tri.y), vtx_pos(vb + tri.z), hit.t, t, bc)) {
+					hit.t = t;
+					hit.inst = inst;
+					hit.prim = i;
+					hit.bc = bc;
+				}
+			}
+			if (sp == 0u) {
+				break;
+			}
+			node = stack[--sp];
+			continue;
+		}
+		uint c0 = nb_base + first;
+		uint c1 = c0 + 1u;
+		float d0 = intersect_aabb(o, inv_d, blas_nodes[2u * c0].xyz, blas_nodes[2u * c0 + 1u].xyz, hit.t);
+		float d1 = intersect_aabb(o, inv_d, blas_nodes[2u * c1].xyz, blas_nodes[2u * c1 + 1u].xyz, hit.t);
+		if (d0 > d1) {
+			float tmp = d0;
+			d0 = d1;
+			d1 = tmp;
+			uint tn = c0;
+			c0 = c1;
+			c1 = tn;
+		}
+		if (d0 >= RAY_TMAX) {
+			if (sp == 0u) {
+				break;
+			}
+			node = stack[--sp];
+			continue;
+		}
+		node = c0;
+		if (d1 < RAY_TMAX && sp < BVH_STACK_SIZE) {
+			stack[sp++] = c1;
+		}
+	}
+}
+
+// Any hit inside one BLAS (shadow rays).
+bool occluded_blas(vec3 o, vec3 d, uvec4 info, float tmax) {
+	vec3 inv_d = safe_inverse(d);
+	uint nb_base = info.x;
+	uint tri_base = info.z;
+	uint vb = info.w;
+	uint stack[BVH_STACK_SIZE];
+	uint sp = 0u;
+	uint node = nb_base;
+	while (true) {
+		vec4 na = blas_nodes[2u * node];
+		vec4 nb = blas_nodes[2u * node + 1u];
+		uint count = floatBitsToUint(nb.w);
+		uint first = floatBitsToUint(na.w);
+		if (count > 0u) {
+			for (uint i = tri_base + first; i < tri_base + first + count; i++) {
+				uvec4 tri = triangles[i];
+				float t;
+				vec2 bc;
+				if (intersect_triangle(o, d, vtx_pos(vb + tri.x), vtx_pos(vb + tri.y), vtx_pos(vb + tri.z), tmax, t, bc)) {
+					return true;
+				}
+			}
+		} else {
+			uint c0 = nb_base + first;
+			uint c1 = c0 + 1u;
+			float d0 = intersect_aabb(o, inv_d, blas_nodes[2u * c0].xyz, blas_nodes[2u * c0 + 1u].xyz, tmax);
+			float d1 = intersect_aabb(o, inv_d, blas_nodes[2u * c1].xyz, blas_nodes[2u * c1 + 1u].xyz, tmax);
+			if (d0 < RAY_TMAX) {
+				if (d1 < RAY_TMAX && sp < BVH_STACK_SIZE) {
+					stack[sp++] = c1;
+				}
+				node = c0;
+				continue;
+			}
+			if (d1 < RAY_TMAX) {
+				node = c1;
+				continue;
+			}
+		}
+		if (sp == 0u) {
+			break;
+		}
+		node = stack[--sp];
+	}
+	return false;
+}
+
+// Closest hit over the whole scene (TLAS -> BLAS). Returns false on miss.
+bool trace_closest(vec3 o, vec3 d, float tmax, out Hit hit) {
+	hit.t = tmax;
+	hit.inst = 0xFFFFFFFFu;
+	hit.prim = 0u;
+	hit.bc = vec2(0.0);
+	vec3 inv_d = safe_inverse(d);
+	uint stack[BVH_STACK_SIZE];
+	uint sp = 0u;
+	uint node = 0u;
+	// Root box test: empty scenes upload a root with an empty (inverted) box.
+	if (intersect_aabb(o, inv_d, tlas_nodes[0].xyz, tlas_nodes[1].xyz, tmax) >= RAY_TMAX) {
+		return false;
+	}
+	while (true) {
+		vec4 na = tlas_nodes[2u * node];
+		vec4 nb = tlas_nodes[2u * node + 1u];
+		uint count = floatBitsToUint(nb.w);
+		uint first = floatBitsToUint(na.w);
+		if (count > 0u) {
+			for (uint i = first; i < first + count; i++) {
+				Instance inst = instances[i];
+				vec3 lo = xform_point(inst.w2o, o);
+				vec3 ld = xform_dir(inst.w2o, d);
+				traverse_blas(lo, ld, inst.info, i, hit);
+			}
+			if (sp == 0u) {
+				break;
+			}
+			node = stack[--sp];
+			continue;
+		}
+		uint c0 = first;
+		uint c1 = first + 1u;
+		float d0 = intersect_aabb(o, inv_d, tlas_nodes[2u * c0].xyz, tlas_nodes[2u * c0 + 1u].xyz, hit.t);
+		float d1 = intersect_aabb(o, inv_d, tlas_nodes[2u * c1].xyz, tlas_nodes[2u * c1 + 1u].xyz, hit.t);
+		if (d0 > d1) {
+			float tmp = d0;
+			d0 = d1;
+			d1 = tmp;
+			uint tn = c0;
+			c0 = c1;
+			c1 = tn;
+		}
+		if (d0 >= RAY_TMAX) {
+			if (sp == 0u) {
+				break;
+			}
+			node = stack[--sp];
+			continue;
+		}
+		node = c0;
+		if (d1 < RAY_TMAX && sp < BVH_STACK_SIZE) {
+			stack[sp++] = c1;
+		}
+	}
+	return hit.inst != 0xFFFFFFFFu;
+}
+
+bool trace_occluded(vec3 o, vec3 d, float tmax) {
+	vec3 inv_d = safe_inverse(d);
+	if (intersect_aabb(o, inv_d, tlas_nodes[0].xyz, tlas_nodes[1].xyz, tmax) >= RAY_TMAX) {
+		return false;
+	}
+	uint stack[BVH_STACK_SIZE];
+	uint sp = 0u;
+	uint node = 0u;
+	while (true) {
+		vec4 na = tlas_nodes[2u * node];
+		vec4 nb = tlas_nodes[2u * node + 1u];
+		uint count = floatBitsToUint(nb.w);
+		uint first = floatBitsToUint(na.w);
+		if (count > 0u) {
+			for (uint i = first; i < first + count; i++) {
+				Instance inst = instances[i];
+				if (occluded_blas(xform_point(inst.w2o, o), xform_dir(inst.w2o, d), inst.info, tmax)) {
+					return true;
+				}
+			}
+		} else {
+			uint c0 = first;
+			uint c1 = first + 1u;
+			float d0 = intersect_aabb(o, inv_d, tlas_nodes[2u * c0].xyz, tlas_nodes[2u * c0 + 1u].xyz, tmax);
+			float d1 = intersect_aabb(o, inv_d, tlas_nodes[2u * c1].xyz, tlas_nodes[2u * c1 + 1u].xyz, tmax);
+			if (d0 < RAY_TMAX) {
+				if (d1 < RAY_TMAX && sp < BVH_STACK_SIZE) {
+					stack[sp++] = c1;
+				}
+				node = c0;
+				continue;
+			}
+			if (d1 < RAY_TMAX) {
+				node = c1;
+				continue;
+			}
+		}
+		if (sp == 0u) {
+			break;
+		}
+		node = stack[--sp];
+	}
+	return false;
+}
+
+// Wachter & Binder 2019, "A Fast and Robust Method for Avoiding
+// Self-Intersection", Ray Tracing Gems, chapter 6. `n` must be the geometric
+// normal on the side the new ray leaves from.
+vec3 offset_ray(vec3 p, vec3 n) {
+	const float origin = 1.0 / 32.0;
+	const float float_scale = 1.0 / 65536.0;
+	const float int_scale = 256.0;
+	ivec3 of_i = ivec3(int_scale * n.x, int_scale * n.y, int_scale * n.z);
+	vec3 p_i = vec3(
+			intBitsToFloat(floatBitsToInt(p.x) + ((p.x < 0.0) ? -of_i.x : of_i.x)),
+			intBitsToFloat(floatBitsToInt(p.y) + ((p.y < 0.0) ? -of_i.y : of_i.y)),
+			intBitsToFloat(floatBitsToInt(p.z) + ((p.z < 0.0) ? -of_i.z : of_i.z)));
+	return vec3(abs(p.x) < origin ? p.x + float_scale * n.x : p_i.x,
+			abs(p.y) < origin ? p.y + float_scale * n.y : p_i.y,
+			abs(p.z) < origin ? p.z + float_scale * n.z : p_i.z);
+}

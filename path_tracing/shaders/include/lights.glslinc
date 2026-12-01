@@ -1,0 +1,440 @@
+// =============================================================================
+// lights.glslinc - environment map, analytic lights, emissive triangles and
+// light selection for next event estimation (NEE).
+//
+// Light selection: one discrete distribution over "light entries" (analytic
+// lights, emissive triangles, environment) proportional to an estimate of
+// emitted power, built on the CPU. For emissive triangles the selection
+// probability is power/total_power, which lets a BSDF-sampled ray that hits an
+// emissive triangle recompute the light pdf locally (needed for MIS).
+// =============================================================================
+
+// ---------------------------------------------------------- environment ----
+// Equirectangular mapping identical to Godot's sky shader
+// (servers/rendering/renderer_rd/shaders/environment/sky.glsl):
+//   u = atan(d.x, -d.z) / 2pi (wrapped to [0,1)), v = acos(d.y) / pi.
+// Panoramas produced by RenderingServer.environment_bake_panorama() are
+// written by copy.glsl with x negated; counts.z = 1 mirrors u for them.
+
+vec2 env_dir_to_uv(vec3 dw) {
+	vec3 d = mat3(fp.env_rotation) * dw;
+	float u = atan(d.x, -d.z) * INV_TWO_PI;
+	if (u < 0.0) {
+		u += 1.0;
+	}
+	if (fp.counts.z != 0u) {
+		u = 1.0 - u;
+	}
+	float v = acos(clamp(d.y, -1.0, 1.0)) * INV_PI;
+	return vec2(u, v);
+}
+
+vec3 env_uv_to_dir(vec2 uv) {
+	float u = fp.counts.z != 0u ? 1.0 - uv.x : uv.x;
+	float phi = u * TWO_PI;
+	float theta = uv.y * PI;
+	vec3 d = vec3(sin(phi) * sin(theta), cos(theta), -cos(phi) * sin(theta));
+	// env_rotation is orthonormal: inverse == transpose.
+	return transpose(mat3(fp.env_rotation)) * d;
+}
+
+uint env_texel_index(vec2 uv) {
+	uint w = uint(fp.env_params.x);
+	uint h = uint(fp.env_params.y);
+	uint x = min(uint(uv.x * float(w)), w - 1u);
+	uint y = min(uint(uv.y * float(h)), h - 1u);
+	return y * w + x;
+}
+
+vec3 env_eval(vec3 dir) {
+	return env_radiance[env_texel_index(env_dir_to_uv(dir))].rgb * fp.env_params.z;
+}
+
+// Solid angle pdf of env_sample() for direction `dir` (PBRT 12.6 / 13.6.7).
+float env_pdf(vec3 dir) {
+	if (fp.env_params.w <= 0.0) {
+		return 0.0;
+	}
+	vec2 uv = env_dir_to_uv(dir);
+	float sin_t = sin(uv.y * PI);
+	if (sin_t <= 0.0) {
+		return 0.0;
+	}
+	float f = env_radiance[env_texel_index(uv)].a;
+	return (f / fp.env_params.w) / (2.0 * PI * PI * sin_t);
+}
+
+// Index of the first element in [first, first+count) whose value exceeds u.
+uint cdf_upper_bound(uint first, uint count, float u) {
+	uint lo = 0u;
+	uint hi = count;
+	while (lo < hi) {
+		uint mid = (lo + hi) >> 1u;
+		if (env_cdf[first + mid] <= u) {
+			lo = mid + 1u;
+		} else {
+			hi = mid;
+		}
+	}
+	return min(lo, count - 1u);
+}
+
+vec3 env_sample(vec2 u, out float pdf) {
+	uint w = uint(fp.env_params.x);
+	uint h = uint(fp.env_params.y);
+	uint marg = w * h;
+	uint y = cdf_upper_bound(marg, h, u.y);
+	float c0 = y > 0u ? env_cdf[marg + y - 1u] : 0.0;
+	float c1 = env_cdf[marg + y];
+	float dv = c1 > c0 ? clamp((u.y - c0) / (c1 - c0), 0.0, 1.0) : 0.5;
+	uint x = cdf_upper_bound(y * w, w, u.x);
+	float r0 = x > 0u ? env_cdf[y * w + x - 1u] : 0.0;
+	float r1 = env_cdf[y * w + x];
+	float du = r1 > r0 ? clamp((u.x - r0) / (r1 - r0), 0.0, 1.0) : 0.5;
+	vec2 uv = vec2((float(x) + du) / float(w), (float(y) + dv) / float(h));
+	uv = clamp(uv, vec2(1e-6), vec2(1.0 - 1e-6));
+	vec3 dir = env_uv_to_dir(uv);
+	pdf = env_pdf(dir);
+	return dir;
+}
+
+// ------------------------------------------------------- analytic lights ---
+
+// Godot's distance window (get_omni_attenuation in scene_forward_lights_inc.glsl).
+float godot_omni_attenuation(float dist, float inv_range, float decay) {
+	float nd = dist * inv_range;
+	nd *= nd;
+	nd *= nd;
+	nd = max(1.0 - nd, 0.0);
+	nd *= nd;
+	return nd * pow(max(dist, 0.0001), -decay);
+}
+
+// Factor applied to the light's intensity for a receiver at distance `dist`
+// (excluding geometric 1/d^2 for sphere lights, see below).
+float distance_factor(Light l, float dist) {
+	if ((fp.frame_info.z & FLAG_GODOT_FALLOFF) != 0u) {
+		float inv_range = l.params.x > 0.0 ? 1.0 / l.params.x : 0.0;
+		return godot_omni_attenuation(dist, inv_range, l.params.y);
+	}
+	return 1.0 / max(dist * dist, 1e-8); // physical inverse square law
+}
+
+// Spot cone profile, same formula as Godot (light_process_spot).
+float spot_factor(Light l, vec3 light_to_point_dir) {
+	if (uint(l.pos_type.w) != LIGHT_SPOT) {
+		return 1.0;
+	}
+	float cone_cos = l.params.z;
+	float scos = max(dot(light_to_point_dir, l.dir_radius.xyz), cone_cos);
+	float rim = max(1e-4, (1.0 - scos) / max(1.0 - cone_cos, 1e-6));
+	return max(0.0, 1.0 - pow(rim, l.params.w));
+}
+
+struct LightSample {
+	vec3 wi;
+	float dist; //    distance to the sampled point (RAY_TMAX for infinitely far)
+	vec3 li; //       incident radiance (or intensity/d^2 for delta lights)
+	float pdf; //     solid angle pdf including light selection (delta: selection pmf)
+	bool is_delta;
+};
+
+// Ray / sphere, returns nearest positive t or -1.
+float intersect_sphere(vec3 o, vec3 d, vec3 c, float r) {
+	vec3 oc = o - c;
+	float b = dot(oc, d);
+	float cc = dot(oc, oc) - r * r;
+	float disc = b * b - cc;
+	if (disc < 0.0) {
+		return -1.0;
+	}
+	float s = sqrt(disc);
+	float t0 = -b - s;
+	if (t0 > 0.0) {
+		return t0;
+	}
+	float t1 = -b + s;
+	return t1 > 0.0 ? t1 : -1.0;
+}
+
+// Sphere light radiance for a receiver at distance `dc` from its center.
+// A uniformly emitting sphere of radiance L has intensity I = L * pi * r^2,
+// hence L = I / (pi r^2) reproduces the point light I/d^2 in the far field.
+vec3 sphere_light_radiance(Light l, float dc, vec3 light_to_point_dir) {
+	float r = l.dir_radius.w;
+	vec3 L = l.color.rgb / (PI * r * r);
+	if ((fp.frame_info.z & FLAG_GODOT_FALLOFF) != 0u) {
+		// Re-shape the falloff to Godot's curve relative to physical 1/d^2.
+		L *= distance_factor(l, dc) * dc * dc;
+	}
+	return L * spot_factor(l, light_to_point_dir);
+}
+
+bool sample_analytic_light(Light l, vec3 p, vec2 u, out LightSample ls) {
+	ls.is_delta = false;
+	uint type = uint(l.pos_type.w);
+	if (type == LIGHT_DIRECTIONAL) {
+		vec3 to_light = -l.dir_radius.xyz;
+		float omc = l.params.z; // 1 - cos(half angle)
+		if (omc <= 0.0) {
+			ls.wi = to_light;
+			ls.li = l.color.rgb;
+			ls.pdf = 1.0;
+			ls.is_delta = true;
+		} else {
+			vec3 t;
+			vec3 b;
+			make_basis(to_light, t, b);
+			ls.wi = normalize(to_world(sample_uniform_cone(u, omc), t, b, to_light));
+			float solid_angle = TWO_PI * omc;
+			ls.li = l.color.rgb / solid_angle; // irradiance spread uniformly over the disk
+			ls.pdf = 1.0 / solid_angle;
+		}
+		ls.dist = RAY_TMAX;
+		return true;
+	}
+	if (type == LIGHT_POINT || type == LIGHT_SPOT) {
+		vec3 c = l.pos_type.xyz;
+		vec3 dvec = c - p;
+		float dc2 = dot(dvec, dvec);
+		float dc = sqrt(dc2);
+		if (dc <= 1e-6) {
+			return false;
+		}
+		vec3 wc = dvec / dc;
+		float r = l.dir_radius.w;
+		if (r <= 0.0) {
+			ls.wi = wc;
+			ls.dist = dc;
+			ls.li = l.color.rgb * distance_factor(l, dc) * spot_factor(l, -wc);
+			ls.pdf = 1.0;
+			ls.is_delta = true;
+			return true;
+		}
+		if (dc <= r) {
+			return false; // receiver inside the light
+		}
+		float sin2_max = (r * r) / dc2;
+		float cos_max = sqrt(max(0.0, 1.0 - sin2_max));
+		float omc = sin2_max / (1.0 + cos_max);
+		vec3 t;
+		vec3 b;
+		make_basis(wc, t, b);
+		ls.wi = normalize(to_world(sample_uniform_cone(u, omc), t, b, wc));
+		float th = intersect_sphere(p, ls.wi, c, r);
+		ls.dist = th > 0.0 ? th : dc - r;
+		ls.li = sphere_light_radiance(l, dc, -wc);
+		ls.pdf = 1.0 / (TWO_PI * omc);
+		return true;
+	}
+	if (type == LIGHT_AREA) {
+		vec3 q = l.pos_type.xyz + (2.0 * u.x - 1.0) * l.axis_u.xyz + (2.0 * u.y - 1.0) * l.axis_v.xyz;
+		vec3 dvec = q - p;
+		float d2 = dot(dvec, dvec);
+		float dist = sqrt(d2);
+		if (dist <= 1e-6) {
+			return false;
+		}
+		ls.wi = dvec / dist;
+		float cos_l = dot(-ls.wi, l.dir_radius.xyz);
+		if (cos_l <= 0.0) {
+			return false; // one-sided emitter
+		}
+		ls.dist = dist;
+		ls.li = l.color.rgb;
+		if ((fp.frame_info.z & FLAG_GODOT_FALLOFF) != 0u) {
+			ls.li *= distance_factor(l, dist) * d2;
+		}
+		ls.pdf = d2 / (cos_l * l.axis_u.w);
+		return true;
+	}
+	return false;
+}
+
+// BSDF-sampled rays can hit sphere and rectangle lights (they are not part of
+// the BVH). Returns the light index or -1, and the hit distance.
+int intersect_emitters(vec3 o, vec3 d, float tmax, out float t_hit) {
+	int best = -1;
+	t_hit = tmax;
+	for (uint i = 0u; i < fp.counts.y; i++) {
+		Light l = lights[i];
+		uint type = uint(l.pos_type.w);
+		if ((type == LIGHT_POINT || type == LIGHT_SPOT) && l.dir_radius.w > 0.0) {
+			float t = intersect_sphere(o, d, l.pos_type.xyz, l.dir_radius.w);
+			if (t > 0.0 && t < t_hit) {
+				t_hit = t;
+				best = int(i);
+			}
+		} else if (type == LIGHT_AREA) {
+			vec3 n = l.dir_radius.xyz;
+			float denom = dot(d, n);
+			if (denom < -1e-8) { // front side only
+				float t = dot(l.pos_type.xyz - o, n) / denom;
+				if (t > 0.0 && t < t_hit) {
+					vec3 q = o + d * t - l.pos_type.xyz;
+					float a = dot(q, l.axis_u.xyz) / dot(l.axis_u.xyz, l.axis_u.xyz);
+					float b = dot(q, l.axis_v.xyz) / dot(l.axis_v.xyz, l.axis_v.xyz);
+					if (abs(a) <= 1.0 && abs(b) <= 1.0) {
+						t_hit = t;
+						best = int(i);
+					}
+				}
+			}
+		}
+	}
+	return best;
+}
+
+// Radiance and light-sampling pdf (solid angle, incl. selection) of an emitter
+// hit by a BSDF ray leaving `o` in direction `d`, at distance t.
+vec3 emitter_hit_radiance(uint idx, vec3 o, vec3 d, float t, out float light_pdf) {
+	Light l = lights[idx];
+	uint type = uint(l.pos_type.w);
+	float pmf = l.color.w;
+	if (type == LIGHT_AREA) {
+		float cos_l = max(dot(-d, l.dir_radius.xyz), 1e-8);
+		light_pdf = pmf * (t * t) / (cos_l * l.axis_u.w);
+		vec3 L = l.color.rgb;
+		if ((fp.frame_info.z & FLAG_GODOT_FALLOFF) != 0u) {
+			L *= distance_factor(l, t) * t * t;
+		}
+		return L;
+	}
+	vec3 c = l.pos_type.xyz;
+	float dc = length(c - o);
+	float r = l.dir_radius.w;
+	float sin2_max = min(1.0, (r * r) / (dc * dc));
+	float cos_max = sqrt(max(0.0, 1.0 - sin2_max));
+	float omc = sin2_max / (1.0 + cos_max);
+	light_pdf = pmf / (TWO_PI * max(omc, 1e-12));
+	return sphere_light_radiance(l, dc, normalize(o - c));
+}
+
+// Weight for an emitter reached by BSDF sampling. `full_weight` is set after
+// camera, delta and medium vertices (no light sample could produce the path).
+// Without NEE every emitter hit counts fully; with NEE but without MIS, only
+// emitters that NEE cannot sample (light pdf == 0) are counted here.
+float emitter_mis_weight(bool full_weight, float bsdf_pdf, float light_pdf) {
+	bool use_nee = (fp.frame_info.z & FLAG_NEE) != 0u;
+	bool use_mis = (fp.frame_info.z & FLAG_MIS) != 0u;
+	if (full_weight || !use_nee || light_pdf <= 0.0) {
+		return 1.0;
+	}
+	return use_mis ? power_heuristic(bsdf_pdf, light_pdf) : 0.0;
+}
+
+// Radiance seen along an escaping ray: environment + directional lights that
+// have a non-zero angular size (sun disks), weighted with emitter_mis_weight.
+vec3 escaped_radiance(vec3 d, bool full_weight, float bsdf_pdf) {
+	vec3 L = vec3(0.0);
+	vec3 le = env_eval(d);
+	if (max3(le) > 0.0) {
+		float lp = full_weight ? 0.0 : fp.light_params.x * env_pdf(d);
+		L += le * emitter_mis_weight(full_weight, bsdf_pdf, lp);
+	}
+	for (uint i = 0u; i < fp.counts.y; i++) {
+		Light l = lights[i];
+		if (uint(l.pos_type.w) != LIGHT_DIRECTIONAL) {
+			continue;
+		}
+		float omc = l.params.z;
+		if (omc <= 0.0) {
+			continue; // delta light: only reachable through NEE
+		}
+		if (1.0 - dot(d, -l.dir_radius.xyz) <= omc) {
+			float solid_angle = TWO_PI * omc;
+			float lp = l.color.w / solid_angle;
+			L += l.color.rgb / solid_angle * emitter_mis_weight(full_weight, bsdf_pdf, lp);
+		}
+	}
+	return L;
+}
+
+// ---------------------------------------------------- emissive triangles ---
+
+vec3 emissive_material_radiance(uint mat, vec2 uv) {
+	Material m = materials[mat];
+	BsdfParams b = make_bsdf(m, uv, (fp.frame_info.z & FLAG_TEXTURES) != 0u);
+	return b.emission;
+}
+
+// Selection pdf (solid angle) for an emissive triangle hit at distance t with
+// cosine cos_l between its normal and the direction towards the receiver.
+float emissive_tri_light_pdf(Material m, float sides, float t, float cos_l) {
+	float total = fp.light_params.y;
+	if (total <= 0.0 || m.coat.w <= 0.0) {
+		return 0.0;
+	}
+	// pmf = pi * Lpow * area * sides / total ; pdf = pmf * t^2 / (cos * area)
+	return PI * m.coat.w * sides * t * t / (max(cos_l, 1e-8) * total);
+}
+
+// ------------------------------------------------------------------ NEE ----
+
+bool sample_light(vec3 p, inout uint rng, out LightSample ls) {
+	uint count = fp.counts.x;
+	ls.pdf = 0.0;
+	ls.is_delta = false;
+	if (count == 0u) {
+		return false;
+	}
+	float u = rnd(rng);
+	vec2 u2 = rnd2(rng);
+	uint lo = 0u;
+	uint hi = count;
+	while (lo < hi) {
+		uint mid = (lo + hi) >> 1u;
+		if (light_entries[mid].cdf <= u) {
+			lo = mid + 1u;
+		} else {
+			hi = mid;
+		}
+	}
+	LightEntry e = light_entries[min(lo, count - 1u)];
+	if (e.pmf <= 0.0) {
+		return false;
+	}
+	if (e.kind == ENTRY_LIGHT) {
+		if (!sample_analytic_light(lights[e.index], p, u2, ls)) {
+			return false;
+		}
+		ls.pdf *= e.pmf;
+		return true;
+	}
+	if (e.kind == ENTRY_TRI) {
+		EmissiveTri et = emissive_tris[e.index];
+		vec2 bb = sample_triangle_bary(u2);
+		float b2 = 1.0 - bb.x - bb.y;
+		vec3 q = bb.x * et.p0.xyz + bb.y * et.p1.xyz + b2 * et.p2.xyz;
+		vec3 dvec = q - p;
+		float d2 = dot(dvec, dvec);
+		float dist = sqrt(d2);
+		if (dist <= 1e-6) {
+			return false;
+		}
+		ls.wi = dvec / dist;
+		float cos_l = dot(-ls.wi, et.n_area.xyz);
+		if (et.uv2_mat.w < 1.5 && cos_l <= 0.0) {
+			return false;
+		}
+		cos_l = abs(cos_l);
+		if (cos_l <= 1e-8) {
+			return false;
+		}
+		vec2 uv = bb.x * et.uv01.xy + bb.y * et.uv01.zw + b2 * et.uv2_mat.xy;
+		ls.li = emissive_material_radiance(uint(et.uv2_mat.z), uv);
+		ls.dist = dist;
+		ls.pdf = e.pmf * d2 / (cos_l * et.n_area.w);
+		return true;
+	}
+	// Environment.
+	float pdf;
+	ls.wi = env_sample(u2, pdf);
+	if (pdf <= 0.0) {
+		return false;
+	}
+	ls.li = env_eval(ls.wi);
+	ls.dist = RAY_TMAX;
+	ls.pdf = pdf * e.pmf;
+	return true;
+}

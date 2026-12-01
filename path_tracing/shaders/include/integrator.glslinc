@@ -1,0 +1,275 @@
+// =============================================================================
+// integrator.glslinc - unidirectional Monte Carlo path tracer.
+//
+// Estimates the rendering equation (Kajiya 1986)
+//   L(x, wo) = Le(x, wo) + Integral f(x, wi, wo) L(x', -wi) |cos theta_i| dwi
+// with:
+//   * BSDF importance sampling (cosine / GGX VNDF / Fresnel-weighted dielectric)
+//   * next event estimation (light sampling) with shadow rays
+//   * multiple importance sampling, power heuristic (Veach 1997)
+//   * Russian roulette (Arvo & Kirk 1990) with eta scaling (PBRT-v4)
+//   * homogeneous participating media inside dielectrics: Beer-Lambert
+//     absorption and single/multiple scattering with a Henyey-Greenstein phase
+//     function, chromatic free-flight sampling with one-sample MIS over RGB
+//     (PBRT-v3 HomogeneousMedium).
+// =============================================================================
+
+struct SurfaceInfo {
+	vec3 p; //        world position
+	vec3 ng; //       geometric normal, oriented "outward" (agreeing with vertex normals)
+	vec3 ns; //       shading normal (outward)
+	vec2 uv;
+	uint material;
+	bool front; //    true when the ray arrives from the outward side
+};
+
+SurfaceInfo surface_from_hit(vec3 ro, vec3 rd, Hit hit) {
+	SurfaceInfo s;
+	Instance inst = instances[hit.inst];
+	uvec4 tri = triangles[hit.prim];
+	uvec3 vi = tri.xyz + uvec3(inst.info.w);
+	vec4 a0 = vertices[2u * vi.x];
+	vec4 a1 = vertices[2u * vi.y];
+	vec4 a2 = vertices[2u * vi.z];
+	vec4 n0 = vertices[2u * vi.x + 1u];
+	vec4 n1 = vertices[2u * vi.y + 1u];
+	vec4 n2 = vertices[2u * vi.z + 1u];
+	float b1 = hit.bc.x;
+	float b2 = hit.bc.y;
+	float b0 = 1.0 - b1 - b2;
+	vec3 p_obj = b0 * a0.xyz + b1 * a1.xyz + b2 * a2.xyz;
+	s.p = xform_point(inst.o2w, p_obj);
+	vec3 ng = normalize(xform_normal(inst.w2o, cross(a1.xyz - a0.xyz, a2.xyz - a0.xyz)));
+	vec3 ns_obj = b0 * n0.xyz + b1 * n1.xyz + b2 * n2.xyz;
+	vec3 ns = dot(ns_obj, ns_obj) > 1e-12 ? normalize(xform_normal(inst.w2o, ns_obj)) : ng;
+	// Winding-independent orientation: the geometric normal follows the
+	// authored vertex normals.
+	if (dot(ng, ns) < 0.0) {
+		ng = -ng;
+	}
+	s.ng = ng;
+	s.ns = ns;
+	s.uv = vec2(b0 * a0.w + b1 * a1.w + b2 * a2.w, b0 * n0.w + b1 * n1.w + b2 * n2.w);
+	s.material = inst.info.y + tri.w;
+	s.front = dot(rd, ng) < 0.0;
+	return s;
+}
+
+void add_contribution(inout vec3 L, vec3 c, uint depth) {
+	float clamp_lum = fp.light_params.z;
+	if (clamp_lum > 0.0 && depth > 0u) {
+		// Firefly suppression (biased): limit the luminance of indirect contributions.
+		float lum = luminance(c);
+		if (lum > clamp_lum) {
+			c *= clamp_lum / lum;
+		}
+	}
+	L += max(c, vec3(0.0));
+}
+
+struct PathAov {
+	vec3 albedo;
+	vec3 normal;
+	float depth;
+};
+
+vec3 trace_path(vec3 ro, vec3 rd, inout uint rng, out PathAov aov) {
+	aov.albedo = vec3(1.0);
+	aov.normal = vec3(0.0);
+	aov.depth = 0.0;
+	bool aov_albedo_done = false;
+
+	bool use_nee = (fp.frame_info.z & FLAG_NEE) != 0u;
+	bool use_mis = use_nee && (fp.frame_info.z & FLAG_MIS) != 0u;
+	bool use_rr = (fp.frame_info.z & FLAG_RR) != 0u;
+	bool textures = (fp.frame_info.z & FLAG_TEXTURES) != 0u;
+	uint max_bounces = fp.frame_info.y;
+
+	vec3 L = vec3(0.0);
+	vec3 beta = vec3(1.0);
+	float eta_scale = 1.0;
+	// When the previous vertex was a delta interaction, a camera vertex, or a
+	// medium scattering event (where NEE is not performed), emitters found by
+	// the path are counted with full weight.
+	bool full_weight = true;
+	float prev_pdf = 0.0;
+	vec3 prev_p = ro;
+	int medium = -1; // material index of the participating medium we are in
+
+	for (uint depth = 0u;; depth++) {
+		Hit hit;
+		bool found = trace_closest(ro, rd, RAY_TMAX, hit);
+		float t_scene = found ? hit.t : RAY_TMAX;
+		float t_light;
+		int light_idx = fp.counts.y > 0u ? intersect_emitters(ro, rd, t_scene, t_light) : -1;
+		float t_surf = light_idx >= 0 ? t_light : t_scene;
+
+		// ---- participating medium (inside a dielectric) -------------------
+		if (medium >= 0) {
+			Material mm = materials[uint(medium)];
+			vec3 sa = mm.absorption.rgb;
+			vec3 ss = mm.scattering.rgb;
+			vec3 st = sa + ss;
+			if (max3(ss) > 0.0) {
+				int ch = min(int(rnd(rng) * 3.0), 2);
+				float st_c = st[ch];
+				float t = st_c > 0.0 ? -log(max(1.0 - rnd(rng), 1e-12)) / st_c : RAY_TMAX;
+				if (t < t_surf) {
+					vec3 tr = exp(-st * t);
+					vec3 pdfv = st * tr;
+					float pdf = (pdfv.x + pdfv.y + pdfv.z) / 3.0;
+					beta *= ss * tr / max(pdf, 1e-12);
+					vec3 p = ro + rd * t;
+					if (depth >= max_bounces) {
+						break;
+					}
+					rd = sample_hg(rd, mm.coat.z, rnd2(rng)); // weight phase/pdf == 1
+					ro = p;
+					full_weight = true; // no NEE at medium vertices (boundaries refract)
+					if (use_rr && depth >= fp.frame_info.w) {
+						float q = clamp(max3(beta), 0.05, 1.0);
+						if (rnd(rng) > q) {
+							break;
+						}
+						beta /= q;
+					}
+					continue;
+				}
+				vec3 tr = exp(-st * t_surf);
+				float p_surf = (tr.x + tr.y + tr.z) / 3.0;
+				beta *= tr / max(p_surf, 1e-12);
+			} else {
+				beta *= exp(-sa * min(t_surf, 1e30));
+			}
+			if (max3(beta) <= 0.0) {
+				break;
+			}
+		}
+
+		// ---- analytic emitter (sphere / rectangle light) -------------------
+		if (light_idx >= 0) {
+			float lp;
+			vec3 le = emitter_hit_radiance(uint(light_idx), ro, rd, t_light, lp);
+			add_contribution(L, beta * le * emitter_mis_weight(full_weight, prev_pdf, lp), depth);
+			if (depth == 0u) {
+				aov.depth = t_light;
+				aov.normal = -rd;
+			}
+			break;
+		}
+
+		// ---- escaped -------------------------------------------------------
+		if (!found) {
+			if (depth > 0u || (fp.frame_info.z & FLAG_ENV_BACKGROUND) != 0u) {
+				add_contribution(L, beta * escaped_radiance(rd, full_weight, prev_pdf), depth);
+			}
+			break;
+		}
+
+		SurfaceInfo si = surface_from_hit(ro, rd, hit);
+		Material mat = materials[si.material];
+		BsdfParams bsdf = make_bsdf(mat, si.uv, textures);
+		vec3 wo_w = -rd;
+
+		if (depth == 0u) {
+			aov.depth = hit.t;
+			aov.normal = si.front ? si.ns : -si.ns;
+		}
+
+		// ---- emission (BSDF-sampled hit on an emissive surface) -------------
+		if (max3(bsdf.emission) > 0.0) {
+			bool two_sided = (mat.tex_channel.w & MAT_FLAG_TWO_SIDED_EMISSION) != 0;
+			if (si.front || two_sided) {
+				float lp = 0.0;
+				if (!full_weight) {
+					float cos_l = abs(dot(si.ng, wo_w));
+					lp = emissive_tri_light_pdf(mat, two_sided ? 2.0 : 1.0, hit.t, cos_l);
+				}
+				add_contribution(L, beta * bsdf.emission * emitter_mis_weight(full_weight, prev_pdf, lp), depth);
+			}
+		}
+
+		if (depth >= max_bounces) {
+			break;
+		}
+
+		// ---- shading frame ---------------------------------------------------
+		vec3 n = si.ns;
+		vec3 ng = si.ng;
+		if (bsdf.two_sided_frame && !si.front) {
+			n = -n;
+			ng = -ng;
+		}
+		vec3 tt;
+		vec3 bb;
+		make_basis(n, tt, bb);
+		vec3 wo = to_local(wo_w, tt, bb, n);
+		if (bsdf.two_sided_frame && wo.z <= 0.0) {
+			// Interpolated normal facing away from the viewer: fall back to the
+			// geometric normal to keep the frame consistent.
+			n = ng;
+			make_basis(n, tt, bb);
+			wo = to_local(wo_w, tt, bb, n);
+		}
+
+		bool has_non_delta = bsdf_has_non_delta(bsdf);
+		if (!aov_albedo_done && (has_non_delta || max3(bsdf.emission) > 0.0)) {
+			aov.albedo = bsdf_guide_albedo(bsdf);
+			aov_albedo_done = true;
+		}
+
+		// ---- next event estimation --------------------------------------------
+		if (use_nee && has_non_delta) {
+			LightSample ls;
+			if (sample_light(si.p, rng, ls) && ls.pdf > 0.0 && max3(ls.li) > 0.0) {
+				vec3 wi = to_local(ls.wi, tt, bb, n);
+				float bsdf_pdf;
+				vec3 f = bsdf_eval(bsdf, wo, wi, bsdf_pdf);
+				// Reject directions on the wrong side of the geometric surface.
+				float side_g = dot(ls.wi, ng);
+				if (max3(f) > 0.0 && side_g * wi.z > 0.0) {
+					vec3 origin = offset_ray(si.p, side_g > 0.0 ? ng : -ng);
+					float tmax = ls.dist >= RAY_TMAX ? RAY_TMAX : ls.dist * (1.0 - 1e-4);
+					if (!trace_occluded(origin, ls.wi, tmax)) {
+						float w = (ls.is_delta || !use_mis) ? 1.0 : power_heuristic(ls.pdf, bsdf_pdf);
+						add_contribution(L, beta * f * abs(wi.z) * ls.li * (w / ls.pdf), depth + 1u);
+					}
+				}
+			}
+		}
+
+		// ---- BSDF sampling -------------------------------------------------------
+		BsdfSample bs;
+		if (!bsdf_sample(bsdf, wo, rng, bs)) {
+			break;
+		}
+		vec3 wi_w = normalize(to_world(bs.wi, tt, bb, n));
+		float side_g = dot(wi_w, ng);
+		if (side_g * bs.wi.z <= 0.0) {
+			break; // sampled direction leaks through the geometric surface
+		}
+		beta *= bs.weight;
+		if (max3(beta) <= 0.0) {
+			break;
+		}
+		full_weight = bs.is_delta;
+		prev_pdf = bs.pdf;
+		if (bs.is_transmission) {
+			eta_scale *= bs.etap * bs.etap;
+			bool entering = dot(wi_w, si.ng) < 0.0; // moving to the inner side of the outward normal
+			medium = (entering && (mat.tex_channel.w & MAT_FLAG_HAS_MEDIUM) != 0) ? int(si.material) : -1;
+		}
+		ro = offset_ray(si.p, side_g > 0.0 ? ng : -ng);
+		rd = wi_w;
+
+		// ---- Russian roulette ------------------------------------------------------
+		if (use_rr && depth >= fp.frame_info.w) {
+			float q = clamp(max3(beta) * eta_scale, 0.05, 1.0);
+			if (rnd(rng) > q) {
+				break;
+			}
+			beta /= q;
+		}
+	}
+	return L;
+}

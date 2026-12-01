@@ -1,0 +1,94 @@
+// =============================================================================
+// scene_data.glslinc - GPU scene representation (set 0, bindings 1..11).
+// Every struct is std430 and mirrored in path_tracing/core/scene_collector.gd.
+// =============================================================================
+
+struct Instance {
+	vec4 w2o[3]; //      rows of the world -> object 3x4 matrix
+	vec4 o2w[3]; //      rows of the object -> world 3x4 matrix
+	uvec4 info; //       x = BLAS node base, y = first material index, z = triangle base, w = vertex base
+};
+
+struct Material {
+	vec4 base_color; //  rgb linear albedo, a = unused
+	vec4 emission; //    rgb emitted radiance (color * energy), w = emission energy multiplier
+	vec4 pbr; //         x = metallic, y = roughness, z = ior, w = transmission
+	vec4 coat; //        x = clearcoat, y = clearcoat roughness, z = HG anisotropy g, w = unused
+	vec4 absorption; //  rgb absorption coefficient sigma_a (1/m)
+	vec4 scattering; //  rgb scattering coefficient sigma_s (1/m)
+	ivec4 tex; //        x = albedo layer, y = roughness layer, z = metallic layer, w = emission layer (-1 = none)
+	ivec4 tex_channel; // x = roughness channel, y = metallic channel, z = emission operator, w = flags (MAT_FLAG_*)
+	vec4 uv_transform; // xy = uv scale, zw = uv offset
+};
+
+struct Light {
+	vec4 pos_type; //    xyz position, w = type (0 directional, 1 point/sphere, 2 spot, 3 rect area)
+	vec4 dir_radius; //  xyz direction the light points to (-Z of node basis), w = sphere radius
+	vec4 color; //       rgb: intensity (point/spot), irradiance (directional), radiance (area / sphere radiance factor); w = selection pmf
+	vec4 params; //      x = range, y = attenuation exponent, z = cos(spot angle) / cos(sun half angle), w = spot angle attenuation
+	vec4 axis_u; //      area: half extent vector along width, w = area
+	vec4 axis_v; //      area: half extent vector along height, w = unused
+};
+
+struct EmissiveTri {
+	vec4 p0; //          world position, w = unused
+	vec4 p1;
+	vec4 p2;
+	vec4 n_area; //      outward normal (unit), w = world area
+	vec4 uv01; //        uv0.xy, uv1.xy
+	vec4 uv2_mat; //     uv2.xy, z = material index (float), w = number of emitting sides (1 or 2)
+};
+
+struct LightEntry {
+	uint kind; //        0 = analytic light, 1 = emissive triangle, 2 = environment
+	uint index;
+	float pmf;
+	float cdf; //        inclusive cumulative distribution value
+};
+
+#define MAT_FLAG_TWO_SIDED_EMISSION 1
+#define MAT_FLAG_HAS_MEDIUM 2
+
+#define ENTRY_LIGHT 0u
+#define ENTRY_TRI 1u
+#define ENTRY_ENV 2u
+
+#define LIGHT_DIRECTIONAL 0u
+#define LIGHT_POINT 1u
+#define LIGHT_SPOT 2u
+#define LIGHT_AREA 3u
+
+layout(set = 0, binding = 1, std430) restrict readonly buffer VertexBuffer {
+	vec4 vertices[]; // 2 per vertex: (px, py, pz, u), (nx, ny, nz, v)
+};
+layout(set = 0, binding = 2, std430) restrict readonly buffer TriangleBuffer {
+	uvec4 triangles[]; // x,y,z mesh-local vertex indices, w = surface index inside the mesh
+};
+layout(set = 0, binding = 3, std430) restrict readonly buffer BlasNodeBuffer {
+	vec4 blas_nodes[]; // 2 per node: (min.xyz, left_or_first bits), (max.xyz, count bits); mesh-local indices
+};
+layout(set = 0, binding = 4, std430) restrict readonly buffer TlasNodeBuffer {
+	vec4 tlas_nodes[]; // same layout, leaves reference instances
+};
+layout(set = 0, binding = 5, std430) restrict readonly buffer InstanceBuffer {
+	Instance instances[];
+};
+layout(set = 0, binding = 6, std430) restrict readonly buffer MaterialBuffer {
+	Material materials[];
+};
+layout(set = 0, binding = 7, std430) restrict readonly buffer LightBuffer {
+	Light lights[];
+};
+layout(set = 0, binding = 8, std430) restrict readonly buffer EmissiveBuffer {
+	EmissiveTri emissive_tris[];
+};
+layout(set = 0, binding = 9, std430) restrict readonly buffer LightEntryBuffer {
+	LightEntry light_entries[];
+};
+layout(set = 0, binding = 10, std430) restrict readonly buffer EnvRadianceBuffer {
+	vec4 env_radiance[]; // width * height texels, rgb linear radiance, a = luminance * sin(theta)
+};
+layout(set = 0, binding = 11, std430) restrict readonly buffer EnvCdfBuffer {
+	float env_cdf[]; // [0, H*W): per-row conditional CDF, [H*W, H*W+H): marginal CDF over rows
+};
+layout(set = 0, binding = 12) uniform sampler2DArray material_textures;

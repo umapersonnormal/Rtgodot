@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://byu4jbqx2mlnx"
+path="res://.godot/imported/denoise.glsl-996fe5379ae2766168410c0bcf6cb3d2.res"
+
+[deps]
+
+source_file="res://path_tracing/shaders/denoise.glsl"
+dest_files=["res://.godot/imported/denoise.glsl-996fe5379ae2766168410c0bcf6cb3d2.res"]
+
+[params]
+

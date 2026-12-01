@@ -1,0 +1,379 @@
+class_name PTGpuRenderer
+extends RefCounted
+## Owns every RenderingDevice resource of the path tracer and records the
+## per-frame compute work. All methods of this class MUST run on the render
+## thread (they are invoked through RenderingServer.call_on_render_thread),
+## and use the main RenderingDevice (RenderingServer.get_rendering_device()),
+## exactly like Godot's official "compute texture" demo. On the main device,
+## submission happens automatically with the frame and barriers between
+## dependent commands are inserted automatically by the render graph
+## (RenderingDevice.barrier() is deprecated and does nothing in 4.7);
+## compute_list_add_barrier() is used between dependent dispatches that live
+## in the same compute list.
+
+const SHADER_PATHS := {
+	"path_trace": "res://path_tracing/shaders/path_trace.glsl",
+	"accumulate": "res://path_tracing/shaders/accumulate.glsl",
+	"denoise": "res://path_tracing/shaders/denoise.glsl",
+	"display": "res://path_tracing/shaders/display.glsl",
+}
+
+const UBO_SIZE := 400
+const GROUP := 8
+
+var rd: RenderingDevice
+var ok := false
+var error := ""
+
+var _shaders: Dictionary = {}
+var _pipelines: Dictionary = {}
+var _ubo: RID
+var _stats: RID
+var _sampler: RID
+var _buffers: Dictionary = {} # name -> {"rid": RID, "size": int}
+var _tex_array: RID
+var _tex_layers := 0
+var _scene_set: RID
+var _scene_set_dirty := true
+
+# Render targets
+var width := 0
+var height := 0
+var _img: Dictionary = {}
+var _frame_set: RID
+var _accum_sets: Array[RID] = [RID(), RID()]
+var _denoise_sets: Array[RID] = [RID(), RID(), RID(), RID()] # [cur * 2 + direction]
+var _display_sets: Array[RID] = [RID(), RID(), RID(), RID()] # [cur * 2 + final dn index]
+var _cur := 0 # index of the history written this frame
+var display_texture: RID
+var device_name := ""
+
+var stats_callback: Callable
+
+const SCENE_BUFFERS := ["vertices", "triangles", "blas_nodes", "tlas_nodes", "instances", "materials", "lights", "emissive", "entries", "env_radiance", "env_cdf"]
+
+
+func initialize() -> bool:
+	rd = RenderingServer.get_rendering_device()
+	if rd == null:
+		error = "RenderingDevice not available. Use the Forward+ or Mobile renderer (Compatibility/OpenGL has no compute shaders)."
+		return false
+	device_name = rd.get_device_name()
+	for key in SHADER_PATHS:
+		var file := load(SHADER_PATHS[key]) as RDShaderFile
+		if file == null:
+			error = "Cannot load shader " + SHADER_PATHS[key] + " (was the project imported?)"
+			return false
+		if file.get_base_error() != "":
+			error = "Shader %s: %s" % [key, file.get_base_error()]
+			return false
+		var spirv := file.get_spirv()
+		var compile_error := spirv.get_stage_compile_error(RenderingDevice.SHADER_STAGE_COMPUTE)
+		if compile_error != "":
+			error = "Shader %s failed to compile:\n%s" % [key, compile_error.left(4000)]
+			return false
+		var sh := rd.shader_create_from_spirv(spirv, "PathTracer_" + key)
+		if not sh.is_valid():
+			error = "shader_create_from_spirv failed for " + key
+			return false
+		_shaders[key] = sh
+		_pipelines[key] = rd.compute_pipeline_create(sh)
+	var zero := PackedByteArray()
+	zero.resize(UBO_SIZE)
+	_ubo = rd.uniform_buffer_create(UBO_SIZE, zero)
+	var z16 := PackedByteArray()
+	z16.resize(16)
+	_stats = rd.storage_buffer_create(16, z16)
+	var ss := RDSamplerState.new()
+	ss.mag_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+	ss.min_filter = RenderingDevice.SAMPLER_FILTER_LINEAR
+	ss.repeat_u = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+	ss.repeat_v = RenderingDevice.SAMPLER_REPEAT_MODE_REPEAT
+	_sampler = rd.sampler_create(ss)
+	for name in SCENE_BUFFERS:
+		upload_buffer(name, z16)
+	var white := PackedByteArray([255, 255, 255, 255])
+	upload_textures([white], 1)
+	ok = true
+	return true
+
+
+## Creates or updates a storage buffer. Buffers grow (never shrink) and a
+## re-creation invalidates the scene uniform set.
+func upload_buffer(name: String, data: PackedByteArray) -> void:
+	if data.size() == 0:
+		data = PackedByteArray()
+		data.resize(16)
+	var size := data.size()
+	if size % 4 != 0:
+		data.resize(size + 4 - size % 4)
+		size = data.size()
+	var cur: Dictionary = _buffers.get(name, {})
+	if cur.is_empty() or int(cur["size"]) < size:
+		if not cur.is_empty():
+			rd.free_rid(cur["rid"])
+		var cap := maxi(size, 16)
+		if not cur.is_empty():
+			cap = maxi(cap, int(cur["size"]) * 3 / 2) # amortized growth
+		var init := data.duplicate()
+		init.resize(cap)
+		_buffers[name] = {"rid": rd.storage_buffer_create(cap, init), "size": cap}
+		_scene_set_dirty = true
+	else:
+		rd.buffer_update(cur["rid"], 0, size, data)
+
+
+func upload_textures(layers: Array, layer_size: int) -> void:
+	if _tex_array.is_valid():
+		rd.free_rid(_tex_array)
+	var fmt := RDTextureFormat.new()
+	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
+	fmt.format = RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM
+	fmt.width = layer_size
+	fmt.height = layer_size
+	fmt.depth = 1
+	fmt.array_layers = layers.size()
+	fmt.mipmaps = 1
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+	var data: Array[PackedByteArray] = []
+	for l in layers:
+		data.append(l)
+	_tex_array = rd.texture_create(fmt, RDTextureView.new(), data)
+	_tex_layers = layers.size()
+	_scene_set_dirty = true
+
+
+func _uniform(type: int, binding: int, ids: Array) -> RDUniform:
+	var u := RDUniform.new()
+	u.uniform_type = type
+	u.binding = binding
+	for id in ids:
+		u.add_id(id)
+	return u
+
+
+func _ubo_uniform() -> RDUniform:
+	return _uniform(RenderingDevice.UNIFORM_TYPE_UNIFORM_BUFFER, 0, [_ubo])
+
+
+func _image_uniform(binding: int, tex: RID) -> RDUniform:
+	return _uniform(RenderingDevice.UNIFORM_TYPE_IMAGE, binding, [tex])
+
+
+func _rebuild_scene_set() -> void:
+	if _scene_set.is_valid() and rd.uniform_set_is_valid(_scene_set):
+		rd.free_rid(_scene_set)
+	var u: Array[RDUniform] = [_ubo_uniform()]
+	var b := 1
+	for name in SCENE_BUFFERS:
+		u.append(_uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, b, [_buffers[name]["rid"]]))
+		b += 1
+	u.append(_uniform(RenderingDevice.UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, [_sampler, _tex_array]))
+	_scene_set = rd.uniform_set_create(u, _shaders["path_trace"], 0)
+	_scene_set_dirty = false
+
+
+func _make_image(format: int, w: int, h: int) -> RID:
+	var fmt := RDTextureFormat.new()
+	fmt.texture_type = RenderingDevice.TEXTURE_TYPE_2D
+	fmt.format = format
+	fmt.width = w
+	fmt.height = h
+	fmt.depth = 1
+	fmt.array_layers = 1
+	fmt.mipmaps = 1
+	fmt.usage_bits = (RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT)
+	var t := rd.texture_create(fmt, RDTextureView.new(), [])
+	rd.texture_clear(t, Color(0, 0, 0, 0), 0, 1, 0, 1)
+	return t
+
+
+func _free_targets() -> void:
+	var sets: Array[RID] = [_frame_set]
+	sets.append_array(_accum_sets)
+	sets.append_array(_denoise_sets)
+	sets.append_array(_display_sets)
+	for s in sets:
+		if s.is_valid() and rd.uniform_set_is_valid(s):
+			rd.free_rid(s)
+	for k in _img:
+		if (_img[k] as RID).is_valid():
+			rd.free_rid(_img[k])
+	_img.clear()
+
+
+func width_height() -> Vector2i:
+	return Vector2i(width, height)
+
+
+## (Re)creates the render targets when the internal resolution changes.
+## Returns true when targets were recreated (history lost).
+func ensure_size(w: int, h: int) -> bool:
+	if w == width and h == height and not _img.is_empty():
+		return false
+	_free_targets()
+	width = w
+	height = h
+	var F32 := RenderingDevice.DATA_FORMAT_R32G32B32A32_SFLOAT
+	var F16 := RenderingDevice.DATA_FORMAT_R16G16B16A16_SFLOAT
+	var R32 := RenderingDevice.DATA_FORMAT_R32_SFLOAT
+	_img["frame_color"] = _make_image(F32, w, h)
+	_img["frame_nd"] = _make_image(F32, w, h)
+	_img["frame_albedo"] = _make_image(F16, w, h)
+	_img["albedo"] = _make_image(F16, w, h)
+	for i in 2:
+		_img["nd%d" % i] = _make_image(F32, w, h)
+		_img["accum%d" % i] = _make_image(F32, w, h)
+		_img["count%d" % i] = _make_image(R32, w, h)
+		_img["dn%d" % i] = _make_image(F32, w, h)
+	_img["display"] = _make_image(RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, w, h)
+	display_texture = _img["display"]
+
+	_frame_set = rd.uniform_set_create([
+		_image_uniform(0, _img["frame_color"]),
+		_image_uniform(1, _img["frame_nd"]),
+		_image_uniform(2, _img["frame_albedo"]),
+	], _shaders["path_trace"], 1)
+	for cur in 2:
+		var prev := 1 - cur
+		_accum_sets[cur] = rd.uniform_set_create([
+			_ubo_uniform(),
+			_image_uniform(1, _img["frame_color"]),
+			_image_uniform(2, _img["frame_nd"]),
+			_image_uniform(3, _img["frame_albedo"]),
+			_image_uniform(4, _img["nd%d" % prev]),
+			_image_uniform(5, _img["accum%d" % prev]),
+			_image_uniform(6, _img["count%d" % prev]),
+			_image_uniform(7, _img["nd%d" % cur]),
+			_image_uniform(8, _img["albedo"]),
+			_image_uniform(9, _img["accum%d" % cur]),
+			_image_uniform(10, _img["count%d" % cur]),
+		], _shaders["accumulate"], 0)
+		for direction in 2:
+			var src := "dn1" if direction == 0 else "dn0"
+			var dst := "dn0" if direction == 0 else "dn1"
+			_denoise_sets[cur * 2 + direction] = rd.uniform_set_create([
+				_ubo_uniform(),
+				_image_uniform(1, _img["accum%d" % cur]),
+				_image_uniform(2, _img["count%d" % cur]),
+				_image_uniform(3, _img["nd%d" % cur]),
+				_image_uniform(4, _img["albedo"]),
+				_image_uniform(5, _img[src]),
+				_image_uniform(6, _img[dst]),
+			], _shaders["denoise"], 0)
+		for fin in 2:
+			_display_sets[cur * 2 + fin] = rd.uniform_set_create([
+				_ubo_uniform(),
+				_image_uniform(1, _img["accum%d" % cur]),
+				_image_uniform(2, _img["count%d" % cur]),
+				_image_uniform(3, _img["dn%d" % fin]),
+				_image_uniform(4, _img["nd%d" % cur]),
+				_image_uniform(5, _img["albedo"]),
+				_image_uniform(6, _img["display"]),
+				_uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 7, [_stats]),
+			], _shaders["display"], 0)
+	return true
+
+
+func _push(values: Array) -> PackedByteArray:
+	var b := PackedByteArray()
+	b.resize(16)
+	for i in 4:
+		var v: Variant = values[i]
+		if v is float:
+			b.encode_float(i * 4, v)
+		else:
+			b.encode_u32(i * 4, int(v))
+	return b
+
+
+## Records one frame of work.
+## params: spp (int), accumulate_mode (0 reset, 1 progressive, 2 temporal),
+## trace (bool: false = only redisplay), denoise (bool), denoise_iterations,
+## denoise_blend, stats (bool), converged_threshold.
+func render(ubo_bytes: PackedByteArray, params: Dictionary) -> void:
+	if not ok or _img.is_empty():
+		return
+	if _scene_set_dirty:
+		_rebuild_scene_set()
+	rd.buffer_update(_ubo, 0, UBO_SIZE, ubo_bytes)
+	var stats: bool = params.get("stats", false)
+	if stats:
+		rd.buffer_clear(_stats, 0, 16)
+	var gx := (width + GROUP - 1) / GROUP
+	var gy := (height + GROUP - 1) / GROUP
+	var trace: bool = params.get("trace", true)
+	var spp: int = params.get("spp", 1)
+	var cl := rd.compute_list_begin()
+	if trace:
+		_cur = 1 - _cur # ping-pong: the previous history stays readable
+		rd.compute_list_bind_compute_pipeline(cl, _pipelines["path_trace"])
+		rd.compute_list_bind_uniform_set(cl, _scene_set, 0)
+		rd.compute_list_bind_uniform_set(cl, _frame_set, 1)
+		for s in spp:
+			var pc := _push([s, spp, 0, 0])
+			rd.compute_list_set_push_constant(cl, pc, pc.size())
+			rd.compute_list_dispatch(cl, gx, gy, 1)
+			rd.compute_list_add_barrier(cl)
+		rd.compute_list_bind_compute_pipeline(cl, _pipelines["accumulate"])
+		rd.compute_list_bind_uniform_set(cl, _accum_sets[_cur], 0)
+		var pa := _push([float(spp), int(params.get("accumulate_mode", 1)), 0, 0])
+		rd.compute_list_set_push_constant(cl, pa, pa.size())
+		rd.compute_list_dispatch(cl, gx, gy, 1)
+		rd.compute_list_add_barrier(cl)
+	var final_dn := 0
+	var denoise: bool = params.get("denoise", false)
+	if denoise:
+		rd.compute_list_bind_compute_pipeline(cl, _pipelines["denoise"])
+		rd.compute_list_bind_uniform_set(cl, _denoise_sets[_cur * 2 + 0], 0)
+		var p0 := _push([0, 0, 0, 0])
+		rd.compute_list_set_push_constant(cl, p0, p0.size())
+		rd.compute_list_dispatch(cl, gx, gy, 1)
+		rd.compute_list_add_barrier(cl)
+		var iters: int = params.get("denoise_iterations", 4)
+		for i in iters:
+			var direction := 1 if i % 2 == 0 else 0
+			rd.compute_list_bind_uniform_set(cl, _denoise_sets[_cur * 2 + direction], 0)
+			var pi := _push([1, 1 << i, 0, 0])
+			rd.compute_list_set_push_constant(cl, pi, pi.size())
+			rd.compute_list_dispatch(cl, gx, gy, 1)
+			rd.compute_list_add_barrier(cl)
+			final_dn = 1 if direction == 1 else 0
+	rd.compute_list_bind_compute_pipeline(cl, _pipelines["display"])
+	rd.compute_list_bind_uniform_set(cl, _display_sets[_cur * 2 + final_dn], 0)
+	var pd := _push([1 if denoise else 0, 1 if stats else 0, float(params.get("converged_threshold", 0.02)), float(params.get("denoise_blend", 1.0))])
+	rd.compute_list_set_push_constant(cl, pd, pd.size())
+	rd.compute_list_dispatch(cl, gx, gy, 1)
+	rd.compute_list_end()
+	if stats and stats_callback.is_valid():
+		rd.buffer_get_data_async(_stats, stats_callback, 0, 16)
+
+
+## Blocking readback of the accumulated HDR history (for tests / export).
+## Returns { "accum": PackedFloat32Array (rgba), "count": PackedFloat32Array }.
+func read_accumulation() -> Dictionary:
+	if _img.is_empty():
+		return {}
+	var a := rd.texture_get_data(_img["accum%d" % _cur], 0)
+	var c := rd.texture_get_data(_img["count%d" % _cur], 0)
+	return {"accum": a.to_float32_array(), "count": c.to_float32_array(), "width": width, "height": height}
+
+
+func free_all() -> void:
+	if rd == null:
+		return
+	_free_targets()
+	if _scene_set.is_valid() and rd.uniform_set_is_valid(_scene_set):
+		rd.free_rid(_scene_set)
+	for name in _buffers:
+		rd.free_rid(_buffers[name]["rid"])
+	_buffers.clear()
+	for r in [_tex_array, _sampler, _ubo, _stats]:
+		if (r as RID).is_valid():
+			rd.free_rid(r)
+	for key in _shaders:
+		rd.free_rid(_shaders[key]) # pipelines are freed with their shader
+	_shaders.clear()
+	_pipelines.clear()
+	ok = false

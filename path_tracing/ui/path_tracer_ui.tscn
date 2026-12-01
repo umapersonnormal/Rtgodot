@@ -1,0 +1,6 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://path_tracing/ui/path_tracer_ui.gd" id="1_ui"]
+
+[node name="PathTracerUI" type="CanvasLayer"]
+script = ExtResource("1_ui")

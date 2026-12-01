@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://bndko8qhsmfuc"
+path="res://.godot/imported/accumulate.glsl-3b7c3c68d10a69a3da0375415d9e1abd.res"
+
+[deps]
+
+source_file="res://path_tracing/shaders/accumulate.glsl"
+dest_files=["res://.godot/imported/accumulate.glsl-3b7c3c68d10a69a3da0375415d9e1abd.res"]
+
+[params]
+

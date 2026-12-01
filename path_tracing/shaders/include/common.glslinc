@@ -1,0 +1,113 @@
+// =============================================================================
+// common.glslinc - constants, frame parameter block and small math helpers.
+//
+// NOTE ON INCLUDES: Godot's RDShaderFile importer (editor/import/
+// resource_importer_shader_file.cpp, Godot 4.7.2) resolves `#include "..."`
+// only ONE level deep (included text is pasted verbatim, nested includes are
+// not processed). Therefore these .glslinc files must never include each
+// other; every top-level .glsl file includes them in dependency order.
+// The .glslinc extension is used so that the editor does not try to import
+// these fragments as standalone shaders.
+// =============================================================================
+
+#define PI 3.14159265358979323846
+#define INV_PI 0.31830988618379067154
+#define TWO_PI 6.28318530717958647692
+#define INV_TWO_PI 0.15915494309189533577
+#define INV_FOUR_PI 0.07957747154594766788
+#define RAY_TMAX 1.0e30
+
+// frame_info.z flags (must match path_tracer_gpu.gd)
+#define FLAG_NEE (1u << 0)
+#define FLAG_MIS (1u << 1)
+#define FLAG_RR (1u << 2)
+#define FLAG_GODOT_FALLOFF (1u << 3)
+#define FLAG_TEXTURES (1u << 4)
+#define FLAG_DOF (1u << 5)
+#define FLAG_ORTHOGONAL (1u << 6)
+#define FLAG_ENV_BACKGROUND (1u << 7)
+#define FLAG_ACCUM_RESET (1u << 8)
+#define FLAG_TEMPORAL (1u << 9)
+#define FLAG_DENOISE (1u << 10)
+
+// Per-frame parameters, std140. Layout mirrored byte by byte in
+// path_tracing/core/gpu_frame_params.gd. Total size: 400 bytes.
+layout(set = 0, binding = 0, std140) uniform FrameParamsBlock {
+	mat4 inv_proj; //         Godot Camera3D.get_camera_projection().inverse() (OpenGL-style clip space)
+	mat4 cam_to_world; //     Camera3D.get_camera_transform()
+	mat4 prev_view_proj; //   previous frame: projection * inverse(camera transform)
+	mat4 env_rotation; //     world direction -> environment map direction (upper 3x3 used)
+	vec4 cam_pos; //          xyz eye position, w = lens (aperture) radius
+	vec4 prev_cam_pos; //     xyz previous eye position, w = focus distance
+	vec4 resolution; //       width, height, 1/width, 1/height
+	vec4 env_params; //       x = env width, y = env height, z = env intensity, w = env importance normalization (avg of f)
+	vec4 light_params; //     x = environment selection pmf, y = total light power, z = firefly clamp (0 = off), w = exposure (linear multiplier)
+	vec4 filter_params; //    x = denoise luminance sigma, y = normal power, z = depth sigma, w = max temporal history
+	uvec4 frame_info; //      x = frame seed, y = max bounces, z = flags, w = russian roulette start depth
+	uvec4 counts; //          x = light entry count, y = analytic light count, z = environment u-mirror flag, w = unused
+	uvec4 view_params; //     x = debug view, y = tonemapper, z = unused, w = unused
+}
+fp;
+
+float luminance(vec3 c) {
+	// Rec. 709 / sRGB primaries luminance weights.
+	return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float max3(vec3 v) {
+	return max(v.x, max(v.y, v.z));
+}
+
+float sqr(float x) {
+	return x * x;
+}
+
+// Orthonormal basis from a unit vector.
+// Duff et al. 2017, "Building an Orthonormal Basis, Revisited", JCGT 6(1).
+void make_basis(vec3 n, out vec3 t, out vec3 b) {
+	float s = n.z >= 0.0 ? 1.0 : -1.0;
+	float a = -1.0 / (s + n.z);
+	float c = n.x * n.y * a;
+	t = vec3(1.0 + s * n.x * n.x * a, s * c, -s * n.x);
+	b = vec3(c, s + n.y * n.y * a, -n.y);
+}
+
+vec3 to_local(vec3 v, vec3 t, vec3 b, vec3 n) {
+	return vec3(dot(v, t), dot(v, b), dot(v, n));
+}
+
+vec3 to_world(vec3 v, vec3 t, vec3 b, vec3 n) {
+	return t * v.x + b * v.y + n * v.z;
+}
+
+float power_heuristic(float pdf_a, float pdf_b) {
+	// Veach 1997, power heuristic with beta = 2.
+	float a2 = pdf_a * pdf_a;
+	float b2 = pdf_b * pdf_b;
+	return (a2 + b2) > 0.0 ? a2 / (a2 + b2) : 0.0;
+}
+
+vec3 srgb_to_linear(vec3 c) {
+	// IEC 61966-2-1 sRGB electro-optical transfer function.
+	vec3 lo = c / 12.92;
+	vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+	return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+	c = max(c, vec3(0.0));
+	vec3 lo = c * 12.92;
+	vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+	return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+// Primary ray direction (unnormalized endpoints) through a pixel position given
+// in pixels. Uses Godot's own projection matrix so FOV, keep_aspect, frustum
+// offsets and orthogonal cameras behave exactly like the rasterizer.
+void camera_ray_points(vec2 pixel_pos, out vec3 p_near, out vec3 p_far) {
+	vec2 ndc = vec2(pixel_pos.x * fp.resolution.z * 2.0 - 1.0, 1.0 - pixel_pos.y * fp.resolution.w * 2.0);
+	vec4 n = fp.inv_proj * vec4(ndc, -1.0, 1.0);
+	vec4 f = fp.inv_proj * vec4(ndc, 1.0, 1.0);
+	p_near = (fp.cam_to_world * vec4(n.xyz / n.w, 1.0)).xyz;
+	p_far = (fp.cam_to_world * vec4(f.xyz / f.w, 1.0)).xyz;
+}

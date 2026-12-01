@@ -1,0 +1,446 @@
+// =============================================================================
+// bsdf.glslinc - physically based material model.
+//
+// Lobes (all evaluated in a local shading frame, z = shading normal):
+//   * Lambertian diffuse, weighted by (1 - metallic)(1 - transmission) and by
+//     (1 - Fd(wo))(1 - Fd(wi)) (Fd = dielectric Fresnel) so that diffuse +
+//     specular never exceeds 1 (energy conserving; single scattering
+//     microfacet lobes lose a few percent at grazing angles).
+//   * GGX / Trowbridge-Reitz microfacet reflection (Cook-Torrance form).
+//     Fresnel = mix(exact dielectric Fresnel(ior), Schlick(F0 = base_color),
+//     metallic): Schlick's approximation is used for metals (artist F0),
+//     the exact equations for the dielectric part (so ior = 1 gives F = 0).
+//   * Dielectric BSDF (reflection + refraction, exact Fresnel equations,
+//     Snell's law, total internal reflection), smooth or rough (GGX), ported
+//     from PBRT-v4 DielectricBxDF (Pharr, Jakob, Humphreys).
+//   * Clearcoat: extra GGX layer (ior 1.5, F0 = 0.04) that attenuates the
+//     layers below it by (1 - c F(wo))(1 - c F(wi)).
+// Masking-shadowing: Smith height-correlated G2 (Heitz 2014).
+// Sampling: visible normal distribution (Heitz 2018, JCGT 7(4)).
+// Roughness convention: alpha = roughness^2 (same as Godot/Disney).
+// =============================================================================
+
+#define DELTA_ALPHA 1e-3 // PBRT-v4 "EffectivelySmooth" threshold
+
+struct BsdfParams {
+	vec3 base;
+	float metallic;
+	float alpha;
+	float ior;
+	float transmission;
+	float clearcoat;
+	float cc_alpha;
+	vec3 emission;
+	vec3 f0; //         specular reflectance at normal incidence (metal/dielectric mix)
+	float f0_diel; //   dielectric F0 from ior
+	float w_diff;
+	float w_spec;
+	float w_trans;
+	bool spec_delta;
+	bool trans_delta;
+	bool cc_delta;
+	bool two_sided_frame; // false for transmissive materials (frame keeps the outward normal)
+};
+
+// ---------------------------------------------------------------- Fresnel ---
+
+float schlick_weight(float cos_t) {
+	float m = clamp(1.0 - cos_t, 0.0, 1.0);
+	float m2 = m * m;
+	return m2 * m2 * m;
+}
+
+vec3 fresnel_schlick(vec3 f0, float cos_t) {
+	return f0 + (1.0 - f0) * schlick_weight(cos_t);
+}
+
+float fresnel_schlick_f(float f0, float cos_t) {
+	return f0 + (1.0 - f0) * schlick_weight(cos_t);
+}
+
+// Exact unpolarized Fresnel reflectance for a dielectric interface (PBRT-v4 FrDielectric).
+// eta = n_inside / n_outside; cos_i measured against the outward normal.
+float fresnel_dielectric(float cos_i, float eta) {
+	cos_i = clamp(cos_i, -1.0, 1.0);
+	if (cos_i < 0.0) {
+		eta = 1.0 / eta;
+		cos_i = -cos_i;
+	}
+	float sin2_i = 1.0 - cos_i * cos_i;
+	float sin2_t = sin2_i / (eta * eta);
+	if (sin2_t >= 1.0) {
+		return 1.0; // total internal reflection
+	}
+	float cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+	float r_parl = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+	float r_perp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+	return 0.5 * (r_parl * r_parl + r_perp * r_perp);
+}
+
+// Snell's law (PBRT-v4 Refract). wi points away from the surface. Returns
+// false on total internal reflection. etap receives the relative IOR used.
+bool refract_dir(vec3 wi, vec3 n, float eta, out float etap, out vec3 wt) {
+	float cos_i = dot(n, wi);
+	if (cos_i < 0.0) {
+		eta = 1.0 / eta;
+		cos_i = -cos_i;
+		n = -n;
+	}
+	float sin2_i = max(0.0, 1.0 - cos_i * cos_i);
+	float sin2_t = sin2_i / (eta * eta);
+	if (sin2_t >= 1.0) {
+		etap = eta;
+		wt = vec3(0.0);
+		return false;
+	}
+	float cos_t = sqrt(max(0.0, 1.0 - sin2_t));
+	wt = -wi / eta + (cos_i / eta - cos_t) * n;
+	etap = eta;
+	return true;
+}
+
+// Specular Fresnel of the opaque layer: exact dielectric Fresnel blended with
+// Schlick's approximation for the metallic part.
+vec3 fresnel_mixed(float f_ior, vec3 base, float metallic, float cos_t) {
+	return mix(vec3(f_ior), fresnel_schlick(base, cos_t), metallic);
+}
+
+// -------------------------------------------------------------------- GGX ---
+
+float ggx_d(vec3 wm, float alpha) {
+	float a2 = alpha * alpha;
+	float c2 = wm.z * wm.z;
+	float d = c2 * (a2 - 1.0) + 1.0;
+	return a2 / (PI * d * d);
+}
+
+float ggx_lambda(vec3 w, float alpha) {
+	float c2 = w.z * w.z;
+	if (c2 <= 0.0) {
+		return 1e30;
+	}
+	float tan2 = max(0.0, 1.0 - c2) / c2;
+	return 0.5 * (sqrt(1.0 + alpha * alpha * tan2) - 1.0);
+}
+
+float ggx_g1(vec3 w, float alpha) {
+	return 1.0 / (1.0 + ggx_lambda(w, alpha));
+}
+
+float ggx_g2(vec3 wo, vec3 wi, float alpha) {
+	return 1.0 / (1.0 + ggx_lambda(wo, alpha) + ggx_lambda(wi, alpha));
+}
+
+// Distribution of visible normals D_w(wm) (Heitz 2018 eq. 3).
+float ggx_pdf_visible(vec3 w, vec3 wm, float alpha) {
+	return ggx_g1(w, alpha) / max(abs(w.z), 1e-8) * ggx_d(wm, alpha) * abs(dot(w, wm));
+}
+
+// Heitz 2018, "Sampling the GGX Distribution of Visible Normals", JCGT 7(4).
+// Isotropic version; w may lie in either hemisphere (it is mirrored up first,
+// as in PBRT-v4 TrowbridgeReitzDistribution::Sample_wm).
+vec3 ggx_sample_visible(vec3 w, float alpha, vec2 u) {
+	vec3 vh = normalize(vec3(alpha * w.x, alpha * w.y, w.z));
+	if (vh.z < 0.0) {
+		vh = -vh;
+	}
+	float lensq = vh.x * vh.x + vh.y * vh.y;
+	vec3 t1 = lensq > 1e-12 ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+	vec3 t2 = cross(vh, t1);
+	float r = sqrt(u.x);
+	float phi = TWO_PI * u.y;
+	float p1 = r * cos(phi);
+	float p2 = r * sin(phi);
+	float s = 0.5 * (1.0 + vh.z);
+	p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
+	vec3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+	return normalize(vec3(alpha * nh.x, alpha * nh.y, max(1e-6, nh.z)));
+}
+
+// ------------------------------------------------------------- set up ------
+
+BsdfParams make_bsdf(Material m, vec2 uv, bool use_textures) {
+	BsdfParams b;
+	vec3 base = m.base_color.rgb;
+	float metallic = m.pbr.x;
+	float roughness = m.pbr.y;
+	vec3 emission = m.emission.rgb;
+	if (use_textures) {
+		vec2 tuv = uv * m.uv_transform.xy + m.uv_transform.zw;
+		if (m.tex.x >= 0) {
+			base *= srgb_to_linear(textureLod(material_textures, vec3(tuv, float(m.tex.x)), 0.0).rgb);
+		}
+		if (m.tex.y >= 0) {
+			vec4 t = textureLod(material_textures, vec3(tuv, float(m.tex.y)), 0.0);
+			int ch = m.tex_channel.x;
+			roughness *= ch == 4 ? dot(t.rgb, vec3(1.0 / 3.0)) : t[clamp(ch, 0, 3)];
+		}
+		if (m.tex.z >= 0) {
+			vec4 t = textureLod(material_textures, vec3(tuv, float(m.tex.z)), 0.0);
+			int ch = m.tex_channel.y;
+			metallic *= ch == 4 ? dot(t.rgb, vec3(1.0 / 3.0)) : t[clamp(ch, 0, 3)];
+		}
+		if (m.tex.w >= 0) {
+			vec3 e = srgb_to_linear(textureLod(material_textures, vec3(tuv, float(m.tex.w)), 0.0).rgb);
+			// Godot BaseMaterial3D: emission_operator 0 = ADD: (emission + tex) * energy,
+			// 1 = MULTIPLY: emission * tex * energy. m.emission.rgb already holds emission * energy.
+			emission = m.tex_channel.z == 1 ? emission * e : emission + e * m.emission.w;
+		}
+	}
+	b.base = clamp(base, vec3(0.0), vec3(1.0));
+	b.metallic = clamp(metallic, 0.0, 1.0);
+	b.alpha = clamp(roughness, 0.0, 1.0);
+	b.alpha *= b.alpha;
+	b.ior = max(m.pbr.z, 1.0001);
+	b.transmission = clamp(m.pbr.w, 0.0, 1.0);
+	b.clearcoat = clamp(m.coat.x, 0.0, 1.0);
+	float ccr = clamp(m.coat.y, 0.0, 1.0);
+	b.cc_alpha = ccr * ccr;
+	b.emission = emission;
+	float r0 = (b.ior - 1.0) / (b.ior + 1.0);
+	b.f0_diel = r0 * r0;
+	b.f0 = mix(vec3(b.f0_diel), b.base, b.metallic);
+	b.w_trans = b.transmission * (1.0 - b.metallic);
+	b.w_spec = 1.0 - b.w_trans;
+	b.w_diff = (1.0 - b.metallic) * (1.0 - b.transmission);
+	b.spec_delta = b.alpha < DELTA_ALPHA;
+	b.trans_delta = b.alpha < DELTA_ALPHA;
+	b.cc_delta = b.cc_alpha < DELTA_ALPHA;
+	b.two_sided_frame = b.w_trans <= 0.0;
+	return b;
+}
+
+bool bsdf_has_non_delta(BsdfParams b) {
+	return (b.w_diff > 0.0 && max3(b.base) > 0.0) || (b.w_spec > 0.0 && !b.spec_delta) ||
+			(b.w_trans > 0.0 && !b.trans_delta) || (b.clearcoat > 0.0 && !b.cc_delta);
+}
+
+// Lobe selection probabilities, functions of wo only (so evaluation and
+// sampling agree). Order: diffuse, specular, transmission, clearcoat.
+vec4 lobe_probabilities(BsdfParams b, vec3 wo) {
+	if (wo.z <= 0.0) {
+		// Only possible for transmissive materials: we are inside the dielectric.
+		return b.w_trans > 0.0 ? vec4(0.0, 0.0, 1.0, 0.0) : vec4(0.0);
+	}
+	float cc_att = 1.0 - b.clearcoat * fresnel_dielectric(wo.z, 1.5);
+	float fd = fresnel_dielectric(wo.z, b.ior);
+	float e_diff = b.w_diff * luminance(b.base) * (1.0 - fd) * cc_att;
+	float e_spec = b.w_spec * luminance(fresnel_mixed(fd, b.base, b.metallic, wo.z)) * cc_att;
+	float e_trans = b.w_trans * cc_att;
+	float e_cc = b.clearcoat * fresnel_dielectric(wo.z, 1.5);
+	vec4 e = max(vec4(e_diff, e_spec, e_trans, e_cc), vec4(0.0));
+	float s = e.x + e.y + e.z + e.w;
+	return s > 0.0 ? e / s : vec4(0.0);
+}
+
+float clearcoat_attenuation(BsdfParams b, vec3 wo, vec3 wi) {
+	if (b.clearcoat <= 0.0) {
+		return 1.0;
+	}
+	return (1.0 - b.clearcoat * fresnel_dielectric(abs(wo.z), 1.5)) * (1.0 - b.clearcoat * fresnel_dielectric(abs(wi.z), 1.5));
+}
+
+// Rough dielectric BSDF value and pdf (PBRT-v4 DielectricBxDF::f / ::PDF),
+// radiance transport mode. Returns f; pdf excludes the lobe-selection probability.
+vec3 dielectric_rough_eval(BsdfParams b, vec3 wo, vec3 wi, out float pdf) {
+	pdf = 0.0;
+	float eta = b.ior;
+	float cos_o = wo.z;
+	float cos_i = wi.z;
+	bool reflect = cos_i * cos_o > 0.0;
+	float etap = 1.0;
+	if (!reflect) {
+		etap = cos_o > 0.0 ? eta : (1.0 / eta);
+	}
+	vec3 wm = wi * etap + wo;
+	if (cos_i == 0.0 || cos_o == 0.0 || dot(wm, wm) == 0.0) {
+		return vec3(0.0);
+	}
+	wm = normalize(wm);
+	if (wm.z < 0.0) {
+		wm = -wm;
+	}
+	if (dot(wm, wi) * cos_i < 0.0 || dot(wm, wo) * cos_o < 0.0) {
+		return vec3(0.0); // back-facing microfacet
+	}
+	float F = fresnel_dielectric(dot(wo, wm), eta);
+	float R = F;
+	float T = 1.0 - F;
+	float sel = R + T; // == 1, kept for clarity with PBRT
+	if (reflect) {
+		pdf = ggx_pdf_visible(wo, wm, b.alpha) / (4.0 * abs(dot(wo, wm))) * (R / sel);
+		float f = ggx_d(wm, b.alpha) * ggx_g2(wo, wi, b.alpha) * F / abs(4.0 * cos_i * cos_o);
+		return vec3(f);
+	}
+	float denom = sqr(dot(wi, wm) + dot(wo, wm) / etap) * cos_i * cos_o;
+	float dwm_dwi = abs(dot(wi, wm)) / sqr(dot(wi, wm) + dot(wo, wm) / etap);
+	pdf = ggx_pdf_visible(wo, wm, b.alpha) * dwm_dwi * (T / sel);
+	float ft = T * ggx_d(wm, b.alpha) * ggx_g2(wo, wi, b.alpha) * abs(dot(wi, wm) * dot(wo, wm) / denom);
+	ft /= etap * etap; // radiance scaling across the interface
+	return vec3(ft) * b.base; // transmission tint
+}
+
+// Microfacet reflection (Cook-Torrance), wo.z > 0, wi.z > 0.
+// Fresnel: exact dielectric (ior) blended with Schlick(base) by `metallic`.
+vec3 microfacet_reflection_eval(float ior, vec3 base, float metallic, float alpha, vec3 wo, vec3 wi, out float pdf) {
+	vec3 wm = normalize(wo + wi);
+	float d = ggx_d(wm, alpha);
+	pdf = ggx_pdf_visible(wo, wm, alpha) / (4.0 * max(dot(wo, wm), 1e-8));
+	float c = dot(wo, wm);
+	vec3 F = fresnel_mixed(fresnel_dielectric(c, ior), base, metallic, c);
+	return F * (d * ggx_g2(wo, wi, alpha) / (4.0 * wo.z * wi.z));
+}
+
+// Sum of all NON-delta lobes and their mixture pdf (includes lobe selection
+// probabilities). Directions are in the local frame. Returns f (no cosine).
+vec3 bsdf_eval(BsdfParams b, vec3 wo, vec3 wi, out float pdf) {
+	pdf = 0.0;
+	vec3 f = vec3(0.0);
+	vec4 p = lobe_probabilities(b, wo);
+	float cc_att = clearcoat_attenuation(b, wo, wi);
+	bool both_up = wo.z > 0.0 && wi.z > 0.0;
+	if (both_up) {
+		if (b.w_diff > 0.0) {
+			float fd = (1.0 - fresnel_dielectric(wo.z, b.ior)) * (1.0 - fresnel_dielectric(wi.z, b.ior));
+			f += cc_att * b.w_diff * fd * b.base * INV_PI;
+			pdf += p.x * wi.z * INV_PI;
+		}
+		if (b.w_spec > 0.0 && !b.spec_delta) {
+			float lp;
+			f += cc_att * b.w_spec * microfacet_reflection_eval(b.ior, b.base, b.metallic, b.alpha, wo, wi, lp);
+			pdf += p.y * lp;
+		}
+		if (b.clearcoat > 0.0 && !b.cc_delta) {
+			float lp;
+			f += b.clearcoat * microfacet_reflection_eval(1.5, vec3(0.0), 0.0, b.cc_alpha, wo, wi, lp);
+			pdf += p.w * lp;
+		}
+	}
+	if (b.w_trans > 0.0 && !b.trans_delta) {
+		float lp;
+		f += cc_att * b.w_trans * dielectric_rough_eval(b, wo, wi, lp);
+		pdf += p.z * lp;
+	}
+	return f;
+}
+
+struct BsdfSample {
+	vec3 wi; //         local frame
+	vec3 weight; //     f * |cos| / pdf (includes lobe selection)
+	float pdf; //       mixture pdf of non-delta lobes, or selection pdf for delta events
+	bool is_delta;
+	bool is_transmission;
+	float etap; //      relative IOR crossed (1 for reflection)
+};
+
+bool bsdf_sample(BsdfParams b, vec3 wo, inout uint rng, out BsdfSample s) {
+	s.wi = vec3(0.0, 0.0, 1.0);
+	s.weight = vec3(0.0);
+	s.pdf = 0.0;
+	s.is_delta = false;
+	s.is_transmission = false;
+	s.etap = 1.0;
+	vec4 p = lobe_probabilities(b, wo);
+	float u = rnd(rng);
+	vec2 u2 = rnd2(rng);
+	float uc = rnd(rng);
+	int lobe;
+	if (u < p.x) {
+		lobe = 0;
+	} else if (u < p.x + p.y) {
+		lobe = 1;
+	} else if (u < p.x + p.y + p.z) {
+		lobe = 2;
+	} else if (p.w > 0.0) {
+		lobe = 3;
+	} else {
+		return false;
+	}
+
+	if (lobe == 0) {
+		s.wi = sample_cosine_hemisphere(u2);
+	} else if (lobe == 1) {
+		if (b.spec_delta) {
+			s.wi = vec3(-wo.x, -wo.y, wo.z);
+			s.is_delta = true;
+			s.pdf = p.y;
+			s.weight = clearcoat_attenuation(b, wo, s.wi) * b.w_spec * fresnel_mixed(fresnel_dielectric(wo.z, b.ior), b.base, b.metallic, wo.z) / p.y;
+			return true;
+		}
+		vec3 wm = ggx_sample_visible(wo, b.alpha, u2);
+		s.wi = reflect(-wo, wm);
+	} else if (lobe == 3) {
+		if (b.cc_delta) {
+			s.wi = vec3(-wo.x, -wo.y, wo.z);
+			s.is_delta = true;
+			s.pdf = p.w;
+			s.weight = vec3(b.clearcoat * fresnel_dielectric(wo.z, 1.5) / p.w);
+			return true;
+		}
+		vec3 wm = ggx_sample_visible(wo, b.cc_alpha, u2);
+		s.wi = reflect(-wo, wm);
+	} else {
+		// Dielectric lobe.
+		float eta = b.ior;
+		if (b.trans_delta) {
+			float R = fresnel_dielectric(wo.z, eta);
+			float T = 1.0 - R;
+			if (uc < R / (R + T)) {
+				s.wi = vec3(-wo.x, -wo.y, wo.z);
+				s.is_delta = true;
+				s.pdf = p.z * R / (R + T);
+				s.weight = vec3(clearcoat_attenuation(b, wo, s.wi) * b.w_trans / p.z);
+				return true;
+			}
+			float etap;
+			vec3 wt;
+			if (!refract_dir(wo, vec3(0.0, 0.0, 1.0), eta, etap, wt)) {
+				return false;
+			}
+			s.wi = wt;
+			s.is_delta = true;
+			s.is_transmission = true;
+			s.etap = etap;
+			s.pdf = p.z * T / (R + T);
+			s.weight = clearcoat_attenuation(b, wo, s.wi) * b.w_trans * b.base / (etap * etap * p.z);
+			return true;
+		}
+		vec3 wm = ggx_sample_visible(wo, b.alpha, u2);
+		float R = fresnel_dielectric(dot(wo, wm), eta);
+		if (uc < R) {
+			s.wi = reflect(-wo, wm);
+			if (s.wi.z * wo.z <= 0.0) {
+				return false;
+			}
+		} else {
+			float etap;
+			vec3 wt;
+			if (!refract_dir(wo, wm, eta, etap, wt)) {
+				return false;
+			}
+			if (wt.z * wo.z >= 0.0 || wt.z == 0.0) {
+				return false;
+			}
+			s.wi = wt;
+			s.is_transmission = true;
+			s.etap = etap;
+		}
+	}
+	if (!s.is_transmission && (s.wi.z <= 0.0 || wo.z <= 0.0) && lobe != 2) {
+		return false;
+	}
+	float pdf;
+	vec3 f = bsdf_eval(b, wo, s.wi, pdf);
+	if (pdf <= 0.0) {
+		return false;
+	}
+	s.pdf = pdf;
+	s.weight = f * abs(s.wi.z) / pdf;
+	return true;
+}
+
+// Albedo used as denoiser guide / demodulation (approximate directional albedo).
+vec3 bsdf_guide_albedo(BsdfParams b) {
+	vec3 a = b.base * b.w_diff + b.f0 * b.metallic + vec3(b.w_trans);
+	return clamp(a + vec3(b.f0_diel) * (1.0 - b.metallic) * (1.0 - b.w_trans), vec3(0.0), vec3(1.0));
+}

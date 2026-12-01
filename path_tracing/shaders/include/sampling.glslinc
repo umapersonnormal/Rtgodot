@@ -1,0 +1,90 @@
+// =============================================================================
+// sampling.glslinc - random numbers and Monte Carlo sampling routines.
+// =============================================================================
+
+// PCG hash, Jarzynski & Olano 2020, "Hash Functions for GPU Rendering", JCGT 9(3).
+uint pcg_hash(uint v) {
+	uint state = v * 747796405u + 2891336453u;
+	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+// PCG-RXS-M-XS 32 bit generator step; returns a float in [0, 1).
+float rnd(inout uint state) {
+	state = state * 747796405u + 2891336453u;
+	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	word = (word >> 22u) ^ word;
+	return float(word >> 8u) * (1.0 / 16777216.0);
+}
+
+vec2 rnd2(inout uint state) {
+	return vec2(rnd(state), rnd(state));
+}
+
+// Shirley & Chiu 1997 concentric square -> disk mapping.
+vec2 sample_concentric_disk(vec2 u) {
+	vec2 o = 2.0 * u - 1.0;
+	if (o.x == 0.0 && o.y == 0.0) {
+		return vec2(0.0);
+	}
+	float r;
+	float theta;
+	if (abs(o.x) > abs(o.y)) {
+		r = o.x;
+		theta = (PI / 4.0) * (o.y / o.x);
+	} else {
+		r = o.y;
+		theta = (PI / 2.0) - (PI / 4.0) * (o.x / o.y);
+	}
+	return r * vec2(cos(theta), sin(theta));
+}
+
+// Malley's method: cosine-weighted hemisphere around +Z. pdf = cos(theta) / pi.
+vec3 sample_cosine_hemisphere(vec2 u) {
+	vec2 d = sample_concentric_disk(u);
+	float z = sqrt(max(0.0, 1.0 - dot(d, d)));
+	return vec3(d, z);
+}
+
+// Uniform direction inside a cone around +Z with 1 - cos(theta_max) = one_minus_cos_max.
+// pdf = 1 / (2 pi (1 - cos theta_max)). Written in terms of (1 - cos) to stay
+// accurate for very small cones (e.g. the sun, 0.27 degrees half angle).
+vec3 sample_uniform_cone(vec2 u, float one_minus_cos_max) {
+	float omc = u.x * one_minus_cos_max; // 1 - cos(theta)
+	float cos_t = 1.0 - omc;
+	float sin_t = sqrt(max(0.0, omc * (2.0 - omc)));
+	float phi = TWO_PI * u.y;
+	return vec3(cos(phi) * sin_t, sin(phi) * sin_t, cos_t);
+}
+
+// Uniform barycentric sample of a triangle (Turk 1990 / PBRT).
+vec2 sample_triangle_bary(vec2 u) {
+	float su = sqrt(u.x);
+	return vec2(1.0 - su, u.y * su); // (b0, b1); b2 = 1 - b0 - b1
+}
+
+// Henyey-Greenstein phase function, cos_theta measured between the incoming
+// propagation direction and the scattered direction (forward scattering g > 0).
+float phase_hg(float cos_theta, float g) {
+	float denom = 1.0 + g * g - 2.0 * g * cos_theta;
+	return INV_FOUR_PI * (1.0 - g * g) / (denom * sqrt(max(denom, 1e-12)));
+}
+
+// Exact inversion of the HG CDF. Returns a direction relative to propagation
+// direction `d`; the pdf equals phase_hg(dot(d, result), g).
+vec3 sample_hg(vec3 d, float g, vec2 u) {
+	float cos_t;
+	if (abs(g) < 1e-3) {
+		cos_t = 1.0 - 2.0 * u.x;
+	} else {
+		float s = (1.0 - g * g) / (1.0 - g + 2.0 * g * u.x);
+		cos_t = (1.0 + g * g - s * s) / (2.0 * g);
+	}
+	cos_t = clamp(cos_t, -1.0, 1.0);
+	float sin_t = sqrt(max(0.0, 1.0 - cos_t * cos_t));
+	float phi = TWO_PI * u.y;
+	vec3 t;
+	vec3 b;
+	make_basis(d, t, b);
+	return normalize(t * (cos(phi) * sin_t) + b * (sin(phi) * sin_t) + d * cos_t);
+}
