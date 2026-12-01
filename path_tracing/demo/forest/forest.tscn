@@ -1,0 +1,55 @@
+[gd_scene format=3]
+
+[ext_resource type="Script" path="res://path_tracing/core/path_tracer.gd" id="1_pt"]
+[ext_resource type="Script" path="res://path_tracing/demo/fly_camera.gd" id="2_cam"]
+[ext_resource type="PackedScene" path="res://path_tracing/ui/path_tracer_ui.tscn" id="3_ui"]
+[ext_resource type="Script" path="res://path_tracing/demo/forest/forest_builder.gd" id="4_forest"]
+
+[sub_resource type="ProceduralSkyMaterial" id="Sky_mat"]
+sky_top_color = Color(0.3, 0.47, 0.78, 1)
+sky_horizon_color = Color(0.72, 0.76, 0.8, 1)
+ground_bottom_color = Color(0.12, 0.11, 0.09, 1)
+ground_horizon_color = Color(0.55, 0.57, 0.55, 1)
+sky_energy_multiplier = 1.0
+
+[sub_resource type="Sky" id="Sky_1"]
+sky_material = SubResource("Sky_mat")
+
+[sub_resource type="Environment" id="Env_forest"]
+background_mode = 2
+sky = SubResource("Sky_1")
+ambient_light_source = 3
+tonemap_mode = 3
+
+[node name="Forest" type="Node3D"]
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="."]
+environment = SubResource("Env_forest")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.7, -2.2, 0)
+light_color = Color(1, 0.84, 0.64, 1)
+light_energy = 3.5
+light_angular_distance = 0.53
+shadow_enabled = true
+sky_mode = 1
+
+[node name="Camera3D" type="Camera3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.9925, -0.1219, 0, 0.1219, 0.9925, 0.6, 1.6, 13)
+fov = 55.0
+script = ExtResource("2_cam")
+speed = 3.0
+
+[node name="ForestBuilder" type="Node3D" parent="."]
+script = ExtResource("4_forest")
+
+[node name="PathTracer" type="Node" parent="."]
+script = ExtResource("1_pt")
+scene_root_path = NodePath("..")
+target_samples = 2048
+max_bounces = 6
+texture_size = 1024
+exposure_ev = 1.8
+
+[node name="PathTracerUI" parent="." instance=ExtResource("3_ui")]
+path_tracer_path = NodePath("../PathTracer")

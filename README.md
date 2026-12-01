@@ -42,7 +42,7 @@ reflexos *screen-space*, GI pré-calculada, nem iluminação falsa.
 | Aceleração | BVH de dois níveis: **BLAS** por `Mesh` (SAH binned, construída na CPU uma única vez e mantida em cache) + **TLAS** sobre instâncias (reconstruída só quando transformações mudam). Suporta `MeshInstance3D` e `MultiMeshInstance3D` |
 | Transporte de luz | Path tracing unidirecional com múltiplos *bounces*, *throughput* de energia, roleta russa (com escala por η² como no PBRT-v4) |
 | Monte Carlo | PCG (Jarzynski & Olano), amostragem cosseno, amostragem GGX de normais visíveis (Heitz 2018), Fresnel dielétrico na escolha reflexão/refração, **NEE** (amostragem explícita de luzes) e **MIS** (heurística de potência, Veach) |
-| Materiais | Lambert; GGX + Smith (G2 correlacionado) Cook-Torrance; metal com Fresnel de Schlick (F0 = cor base); dielétrico liso/rugoso (reflexão + refração por Snell, Fresnel exato, reflexão interna total); clearcoat; emissivo (uma ou duas faces) |
+| Materiais | Lambert; GGX + Smith (G2 correlacionado) Cook-Torrance; metal com Fresnel de Schlick (F0 = cor base); dielétrico liso/rugoso (reflexão + refração por Snell, Fresnel exato, reflexão interna total); clearcoat; emissivo (uma ou duas faces); **translucidez fina** (`backlight` do Godot: transmissão difusa em folhas/grama); **recorte por alfa** (`ALPHA_SCISSOR`/`ALPHA_HASH`, testado dentro da travessia do BVH para raios de câmera e de sombra) |
 | Meios | Absorção de Beer-Lambert e espalhamento homogêneo com fase Henyey-Greenstein dentro de objetos transmissivos (amostragem cromática de distância, PBRT-v3) |
 | Luzes | `DirectionalLight3D` (disco solar de `light_angular_distance`), `OmniLight3D`/`SpotLight3D` (pontuais, ou esféricas com `light_size`), `AreaLight3D` (retângulo), malhas emissivas, ambiente (cor, céu do `Environment`, HDRI) com amostragem por importância |
 | Acumulação | Progressiva (soma exata, converge para o valor esperado) e temporal (reprojeção estilo SVGF quando a câmera se move) |
@@ -125,6 +125,42 @@ Metadados reconhecidos:
 |---|---|---|
 | `path_tracing_exclude = true` | qualquer nó | o nó e seus filhos são ignorados (ex.: luz só de pré-visualização raster) |
 | `path_tracing_material` | `MeshInstance3D` ou `Material` | material usado pelo path tracer |
+
+---
+
+## Cena de floresta
+
+`res://path_tracing/demo/forest/forest.tscn` — floresta gerada proceduralmente
+(semente fixa) e renderizada pelo path tracer:
+
+![Floresta, 128 spp + denoiser](docs/images/forest_128spp_denoised.png)
+
+| Elemento | Como foi feito |
+|---|---|
+| Árvores e arbustos | `forest/tree_generator.gd`: **port para GDScript do algoritmo do [EZ-Tree](https://github.com/dgreenheck/ez-tree)** (Daniel Greenheck, licença MIT): crescimento por seções com "gnarliness", torção e força de crescimento, galhos filhos com amostragem estratificada, cartões de folha cruzados. Presets copiados dos JSON do EZ-Tree (carvalho, freixo, álamo, pinheiro, arbusto) |
+| Texturas | Casca: fotos **ambientCG Bark001/007/012 (CC0)**; folhas: PNGs com alfa do EZ-Tree (MIT), baixados do GitHub (Git LFS). Atribuição em `forest/textures/LICENSE.md` |
+| Grama | Lâminas individuais curvadas e afiladas (7 triângulos cada), translúcidas, em patches de 2×2 m instanciados por `MultiMesh` |
+| Terreno | Malha de 120×120 células com altura de `FastNoiseLite`; textura de chão gerada (solo, musgo, folhas secas) |
+| Pedras, tronco caído | Esferas deformadas por ruído 3D; cilindro com casca |
+| Luz | `DirectionalLight3D` (sol, 0,53° de diâmetro) + céu `ProceduralSkyMaterial` |
+| Escala | ~189 mil triângulos únicos em 763 instâncias (MultiMesh → TLAS); geração em ~0,6 s |
+
+O `ForestBuilder` é `@tool`: a floresta também aparece na viewport do editor
+(rasterizada). Parâmetros no Inspetor: `forest_seed`, `area`, `tree_count`,
+`bush_count`, `grass_extent`.
+
+**Sol duplicado**: um céu do Godot que "vê" a `DirectionalLight3D` desenha o
+disco solar no mapa de radiância, e o path tracer somaria o sol duas vezes
+(mapa de ambiente + luz). Nas cenas, a luz usa `sky_mode = Light Only`; faça
+o mesmo nas suas cenas com céu procedural/físico.
+
+Comparação com o rasterizador do Godot na mesma vista:
+![Floresta no rasterizador](docs/images/forest_godot_raster.png)
+
+Fontes consultadas para a floresta: código e presets do EZ-Tree
+(`src/lib/tree.js`, `src/lib/presets/*.json`) e o arquivo de atribuição de
+texturas do projeto. Sites de assets (Poly Haven, ambientCG, Sketchfab, Kenney)
+não eram acessíveis daqui; só o GitHub.
 
 ---
 
@@ -307,6 +343,10 @@ são construídas em código para que o valor esperado seja conhecido.
 | Céu por shader customizado via bake vs rasterizador (6 direções) | raster | iguais (≤ 0,002) | — |
 | Arquivo HDRI (EXR) vs rasterizador (2 direções) | raster | iguais (≤ 0,003) | — |
 | Convergência Monte Carlo: RMSE(16 spp)/RMSE(64 spp) | ≈ 1,96 | 2,048 | dentro da faixa 1,6–2,4 |
+| *White furnace*: folha fina translúcida (albedo 0,8, backlight 0,4) | 0,8 | 0,80057 | 0,07 % |
+| Translucidez com luz por trás: `L = a·backlight·E` | 0,45 | 0,45000 | 0,00 % |
+| Oclusor com recorte alfa total não projeta sombra | 0,25 | 0,25000 | 0,00 % |
+| Esfera com recorte alfa total é invisível | 1 | 1,00000 | 0,00 % |
 
 
 Outros testes manuais/visuais executados:
@@ -350,9 +390,12 @@ Não implementado / não verificado (nada disto é anunciado como funcional):
    (cenas com milhões de triângulos teriam construção lenta). Sem *refit* para
    malhas deformáveis.
 5. **Materiais**: `ShaderMaterial` não é avaliado; mapas normais, AO, altura,
-   detalhe, *rim*, anisotropia, *subsurface/backlight* do Godot, cores de
-   vértice e transparência alfa/*alpha scissor* não são suportados. Texturas
-   são reamostradas para um tamanho fixo (padrão 512²) sem mipmaps.
+   detalhe, *rim*, anisotropia, *subsurface scattering*, `backlight_texture`,
+   cores de vértice e transparência por mistura (`TRANSPARENCY_ALPHA`, exceto
+   via `PathTracingMaterial`) não são suportados. O `backlight` é interpretado
+   como fração transmitida que conserva energia (o Godot soma a luz traseira sem
+   reduzir a reflexão). Texturas são reamostradas para um tamanho fixo (padrão
+   512²) sem mipmaps.
 6. **Luzes**: unidades físicas de luz do Godot não suportadas (aviso emitido);
    `light_projector`, `area_texture`, máscaras de cull, `shadow_enabled = false`
    e luzes negativas não são respeitados (luzes sempre projetam sombras; luzes
