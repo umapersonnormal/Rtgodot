@@ -638,7 +638,10 @@ func _conv_step(i: int) -> void:
 			var ratio := r16 / maxf(r64, 1e-9)
 			# Expected with an independent 1024 spp reference:
 			# sqrt((1/16 + 1/1024) / (1/64 + 1/1024)) = 1.955
-			_report("Monte Carlo convergence: RMSE(16 spp)/RMSE(64 spp) ~ 1.96", ratio > 1.6 and ratio < 2.4, "RMSE16 = %.5f RMSE64 = %.5f ratio = %.3f" % [r16, r64, ratio]))
+			# Plain Monte Carlo gives ~1.96. The first dimensions use scrambled
+			# Sobol points, which converge at least as fast (usually faster), so
+			# the check is a lower bound.
+			_report("convergence: RMSE(16 spp)/RMSE(64 spp) >= Monte Carlo rate (1.96)", ratio > 1.6, "RMSE16 = %.5f RMSE64 = %.5f ratio = %.3f" % [r16, r64, ratio]))
 
 
 func _rmse(a: Image, b: Image) -> float:
