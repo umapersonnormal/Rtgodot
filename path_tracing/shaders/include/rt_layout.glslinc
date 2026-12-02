@@ -10,6 +10,7 @@ layout(set = 0, binding = 13) uniform accelerationStructureEXT rt_tlas;
 layout(set = 1, binding = 0, rgba32f) uniform restrict image2D frame_color;
 layout(set = 1, binding = 1, rgba32f) uniform restrict image2D frame_nd;
 layout(set = 1, binding = 2, rgba16f) uniform restrict image2D frame_albedo;
+layout(set = 1, binding = 3, r32f) uniform restrict readonly image2D active_mask;
 
 layout(push_constant, std430) uniform PushConstants {
 	uint sample_index;

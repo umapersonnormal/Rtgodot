@@ -34,8 +34,11 @@ void main() {
 	vec4 c = vec4(0.0);
 	vec4 nd = vec4(0.0);
 	vec4 al = vec4(0.0);
-	for (uint si = 0u; si < max(fp.view_params.z, 1u); si++) { // spp via UBO: push constants did not reach raygen on 4.7.2
+	uint spp = imageLoad(active_mask, px).r < 0.5 ? 0u : max(fp.view_params.z, 1u); // 0: converged pixel
+	uint pixel_seed = pcg_hash(uint(px.x) ^ pcg_hash(uint(px.y) ^ pcg_hash(fp.sampler_params.y)));
+	for (uint si = 0u; si < spp; si++) { // spp via UBO: push constants did not reach raygen on 4.7.2
 		uint rng = pcg_hash(uint(px.x) ^ pcg_hash(uint(px.y) ^ pcg_hash(fp.frame_info.x * 1024u + si)));
+		sampler_begin(fp.sampler_params.x + si, pixel_seed);
 		vec2 pixel_pos = vec2(px) + rnd2(rng);
 		vec3 p_near;
 		vec3 p_far;

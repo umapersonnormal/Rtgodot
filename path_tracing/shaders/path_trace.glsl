@@ -21,7 +21,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 1, binding = 0, rgba32f) uniform restrict image2D frame_color; //  rgb = sum of radiance, a = sum of luminance^2
 layout(set = 1, binding = 1, rgba32f) uniform restrict image2D frame_nd; //     xyz = sum of normals, w = sum of depths
-layout(set = 1, binding = 2, rgba16f) uniform restrict image2D frame_albedo; // rgb = sum of guide albedo
+layout(set = 1, binding = 2, rgba16f) uniform restrict image2D frame_albedo; // rgb = sum of guide albedo, a = samples traced this frame
+layout(set = 1, binding = 3, r32f) uniform restrict readonly image2D active_mask; // adaptive sampling: 0 = converged, skip
 
 layout(push_constant, std430) uniform PushConstants {
 	uint sample_index; //  index of this dispatch inside the frame
@@ -36,8 +37,18 @@ void main() {
 	if (px.x >= int(fp.resolution.x) || px.y >= int(fp.resolution.y)) {
 		return;
 	}
+	if (imageLoad(active_mask, px).r < 0.5) {
+		// Converged pixel (noise threshold reached): no new sample this frame.
+		if (pc.sample_index == 0u) {
+			imageStore(frame_color, px, vec4(0.0));
+			imageStore(frame_nd, px, vec4(0.0));
+			imageStore(frame_albedo, px, vec4(0.0));
+		}
+		return;
+	}
 	uint seed = pcg_hash(uint(px.x) ^ pcg_hash(uint(px.y) ^ pcg_hash(fp.frame_info.x * 1024u + pc.sample_index)));
 	uint rng = seed;
+	sampler_begin(fp.sampler_params.x + pc.sample_index, pcg_hash(uint(px.x) ^ pcg_hash(uint(px.y) ^ pcg_hash(fp.sampler_params.y))));
 
 	// Sub-pixel jitter: box-filtered anti-aliasing through random sampling.
 	vec2 pixel_pos = vec2(px) + rnd2(rng);

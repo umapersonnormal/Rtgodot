@@ -448,11 +448,18 @@ func rt_mesh_data(mesh_id: int) -> Dictionary:
 	return e["rt"]
 
 
-## Instances in GPU order (= instance custom index): [[mesh_id, Transform3D], ...]
+## Instances in GPU order (= instance custom index):
+## [[mesh_id, Transform3D, has_alpha_cutout_material], ...]
 func rt_instances() -> Array:
 	var out: Array = []
 	for inst in _instances:
-		out.append([inst["mesh_id"], inst["xform"]])
+		var cutout := false
+		var base: int = inst["mat_base"]
+		for k in (inst["mats"] as Array).size():
+			var o: int = (base + k) * PTMaterialConverter.STRIDE + 124 # flags field
+			if o + 4 <= material_bytes.size() and (material_bytes.decode_s32(o) & PTMaterialConverter.FLAG_ALPHA_CUTOUT) != 0:
+				cutout = true
+		out.append([inst["mesh_id"], inst["xform"], cutout])
 	return out
 
 

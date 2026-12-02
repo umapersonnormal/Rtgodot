@@ -26,7 +26,7 @@ layout(set = 0, binding = 4, rgba32f) uniform restrict readonly image2D prev_nd;
 layout(set = 0, binding = 5, rgba32f) uniform restrict readonly image2D prev_accum; //  rgb sum, a = sum lum^2
 layout(set = 0, binding = 6, r32f) uniform restrict readonly image2D prev_count;
 layout(set = 0, binding = 7, rgba32f) uniform restrict writeonly image2D out_nd;
-layout(set = 0, binding = 8, rgba16f) uniform restrict writeonly image2D out_albedo;
+layout(set = 0, binding = 8, rgba16f) uniform restrict writeonly image2D out_albedo; // left untouched for converged pixels
 layout(set = 0, binding = 9, rgba32f) uniform restrict writeonly image2D out_accum;
 layout(set = 0, binding = 10, r32f) uniform restrict writeonly image2D out_count;
 
@@ -64,17 +64,25 @@ void main() {
 	if (px.x >= size.x || px.y >= size.y) {
 		return;
 	}
-	float inv_spp = 1.0 / max(pc.frame_samples, 1.0);
+	// Samples actually traced for this pixel this frame (frame_albedo.a counts
+	// them): 0 for pixels skipped by adaptive sampling.
+	vec4 fal_raw = imageLoad(frame_albedo, px);
+	float frame_n = fal_raw.a;
+	float inv_spp = 1.0 / max(frame_n, 1.0);
 	vec4 fc = imageLoad(frame_color, px);
 	vec4 fnd = imageLoad(frame_nd, px) * inv_spp;
-	vec4 fal = imageLoad(frame_albedo, px) * inv_spp;
+	vec4 fal = fal_raw * inv_spp;
 	vec3 n = dot(fnd.xyz, fnd.xyz) > 1e-12 ? normalize(fnd.xyz) : vec3(0.0);
 	float depth = fnd.w;
-	imageStore(out_nd, px, vec4(n, depth));
-	imageStore(out_albedo, px, vec4(fal.rgb, 1.0));
+	if (frame_n > 0.0) {
+		imageStore(out_nd, px, vec4(n, depth));
+		imageStore(out_albedo, px, vec4(fal.rgb, 1.0));
+	} else {
+		imageStore(out_nd, px, imageLoad(prev_nd, px)); // keep the guide buffers of a converged pixel
+	}
 
 	vec4 acc = fc;
-	float cnt = pc.frame_samples;
+	float cnt = frame_n;
 
 	if (pc.mode == 1u) {
 		acc += imageLoad(prev_accum, px);

@@ -30,6 +30,8 @@ func _ready() -> void:
 		return
 	_pt.target_samples = int(_args.get("spp", "64"))
 	_pt.samples_per_frame = int(_args.get("spf", "4"))
+	_pt.target_fps = int(_args.get("fps", "0"))
+	_pt.noise_threshold = float(_args.get("threshold", "0"))
 	_pt.fixed_width = int(_args.get("width", "640"))
 	_pt.denoiser_enabled = _args.get("denoise", "0") == "1"
 	_pt.max_bounces = int(_args.get("bounces", str(_pt.max_bounces)))

@@ -21,7 +21,8 @@ var _spp_override := 0
 var _only := ""
 var _cpu_done := false
 var _backend := "?"
-var _rt := true # hardware ray tracing when supported (--rt=0 forces the compute BVH)
+var _rt := true
+var _adaptive := 0.0 # noise threshold used by the tests (--adaptive=0.01) # hardware ray tracing when supported (--rt=0 forces the compute BVH)
 
 
 func _ready() -> void:
@@ -30,6 +31,8 @@ func _ready() -> void:
 			_only = a.trim_prefix("--only=")
 		elif a.begins_with("--rt="):
 			_rt = a.trim_prefix("--rt=") == "1"
+		elif a.begins_with("--adaptive="):
+			_adaptive = float(a.trim_prefix("--adaptive="))
 		elif a.begins_with("--spp="):
 			_spp_override = int(a.trim_prefix("--spp="))
 	_tests = [
@@ -124,6 +127,8 @@ func _new_case(name: String, spp: int, bounces: int, env_color: Color, env_inten
 	_pt.russian_roulette = true
 	_pt.firefly_clamp = 0.0
 	_pt.hardware_ray_tracing = _rt
+	_pt.target_fps = 0 # fixed samples per frame (deterministic tests)
+	_pt.noise_threshold = _adaptive
 	var geo := Node3D.new()
 	geo.name = "Geo"
 	_current.add_child(geo)

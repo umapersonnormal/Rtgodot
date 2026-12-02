@@ -9,12 +9,96 @@ uint pcg_hash(uint v) {
 	return (word >> 22u) ^ word;
 }
 
+// -----------------------------------------------------------------------------
+// Low-discrepancy sampling: the first SOBOL_DIMS random numbers of every path
+// (pixel jitter, lens, first light sample and first BSDF sample) come from an
+// Owen-scrambled, shuffled Sobol sequence (Burley 2020, "Practical Hash-based
+// Owen Scrambling", JCGT 9(4)), padded in independent 4D groups. Later
+// dimensions use PCG. Scrambling keeps every pixel's estimator unbiased while
+// the points of successive samples stay stratified, which lowers the noise
+// for the same sample count. Direction numbers: Joe & Kuo (new-joe-kuo-6.21201),
+// dimensions 1-4; the (0,m,2)-net property of dims 0-1 was verified offline.
+// -----------------------------------------------------------------------------
+#define SOBOL_DIMS 12u
+
+const uint SOBOL_D0[32] = uint[32](0x80000000u, 0x40000000u, 0x20000000u, 0x10000000u, 0x08000000u, 0x04000000u, 0x02000000u, 0x01000000u, 0x00800000u, 0x00400000u, 0x00200000u, 0x00100000u, 0x00080000u, 0x00040000u, 0x00020000u, 0x00010000u, 0x00008000u, 0x00004000u, 0x00002000u, 0x00001000u, 0x00000800u, 0x00000400u, 0x00000200u, 0x00000100u, 0x00000080u, 0x00000040u, 0x00000020u, 0x00000010u, 0x00000008u, 0x00000004u, 0x00000002u, 0x00000001u);
+const uint SOBOL_D1[32] = uint[32](0x80000000u, 0xc0000000u, 0xa0000000u, 0xf0000000u, 0x88000000u, 0xcc000000u, 0xaa000000u, 0xff000000u, 0x80800000u, 0xc0c00000u, 0xa0a00000u, 0xf0f00000u, 0x88880000u, 0xcccc0000u, 0xaaaa0000u, 0xffff0000u, 0x80008000u, 0xc000c000u, 0xa000a000u, 0xf000f000u, 0x88008800u, 0xcc00cc00u, 0xaa00aa00u, 0xff00ff00u, 0x80808080u, 0xc0c0c0c0u, 0xa0a0a0a0u, 0xf0f0f0f0u, 0x88888888u, 0xccccccccu, 0xaaaaaaaau, 0xffffffffu);
+const uint SOBOL_D2[32] = uint[32](0x80000000u, 0xc0000000u, 0x60000000u, 0x90000000u, 0xe8000000u, 0x5c000000u, 0x8e000000u, 0xc5000000u, 0x68800000u, 0x9cc00000u, 0xee600000u, 0x55900000u, 0x80680000u, 0xc09c0000u, 0x60ee0000u, 0x90550000u, 0xe8808000u, 0x5cc0c000u, 0x8e606000u, 0xc5909000u, 0x6868e800u, 0x9c9c5c00u, 0xeeee8e00u, 0x5555c500u, 0x8000e880u, 0xc0005cc0u, 0x60008e60u, 0x9000c590u, 0xe8006868u, 0x5c009c9cu, 0x8e00eeeeu, 0xc5005555u);
+const uint SOBOL_D3[32] = uint[32](0x80000000u, 0xc0000000u, 0x20000000u, 0x50000000u, 0xf8000000u, 0x74000000u, 0xa2000000u, 0x93000000u, 0xd8800000u, 0x25400000u, 0x59e00000u, 0xe6d00000u, 0x78080000u, 0xb40c0000u, 0x82020000u, 0xc3050000u, 0x208f8000u, 0x51474000u, 0xfbea2000u, 0x75d93000u, 0xa0858800u, 0x914e5400u, 0xdbe79e00u, 0x25db6d00u, 0x58800080u, 0xe54000c0u, 0x79e00020u, 0xb6d00050u, 0x800800f8u, 0xc00c0074u, 0x200200a2u, 0x50050093u);
+
+uint g_sobol_index; // sample number of this pixel's sequence
+uint g_sobol_seed; //  per-pixel scramble seed
+uint g_dim; //         next dimension to consume
+uint g_group = 0xFFFFFFFFu;
+vec4 g_group_values;
+
+uvec4 sobol4(uint index) {
+	uvec4 x = uvec4(0u);
+	for (uint b = 0u; b < 32u; b++) {
+		if (((index >> b) & 1u) != 0u) {
+			x ^= uvec4(SOBOL_D0[b], SOBOL_D1[b], SOBOL_D2[b], SOBOL_D3[b]);
+		}
+	}
+	return x;
+}
+
+// Laine-Karras style hash: the multipliers are even, so each output bit only
+// depends on itself and lower bits -> applied to bit-reversed values this is a
+// valid nested uniform (Owen) scramble.
+uint lk_permutation(uint x, uint seed) {
+	x += seed;
+	x ^= x * 0x6c50b47cu;
+	x ^= x * 0xb82f1e52u;
+	x ^= x * 0xc7afe638u;
+	x ^= x * 0x8d22f6e6u;
+	return x;
+}
+
+uint nested_uniform_scramble(uint x, uint seed) {
+	return bitfieldReverse(lk_permutation(bitfieldReverse(x), seed));
+}
+
+uint hash_combine(uint seed, uint v) {
+	return seed ^ (v + 0x9e3779b9u + (seed << 6u) + (seed >> 2u));
+}
+
+vec4 shuffled_scrambled_sobol4(uint index, uint seed) {
+	index = nested_uniform_scramble(index, seed);
+	uvec4 x = sobol4(index);
+	x.x = nested_uniform_scramble(x.x, hash_combine(seed, 0u));
+	x.y = nested_uniform_scramble(x.y, hash_combine(seed, 1u));
+	x.z = nested_uniform_scramble(x.z, hash_combine(seed, 2u));
+	x.w = nested_uniform_scramble(x.w, hash_combine(seed, 3u));
+	return vec4(x >> 8u) * (1.0 / 16777216.0); // 24 bits: strictly < 1
+}
+
+void sampler_begin(uint sample_number, uint pixel_seed) {
+	g_sobol_index = sample_number;
+	g_sobol_seed = pixel_seed;
+	g_dim = 0u;
+	g_group = 0xFFFFFFFFu;
+}
+
 // PCG-RXS-M-XS 32 bit generator step; returns a float in [0, 1).
-float rnd(inout uint state) {
+float rnd_pcg(inout uint state) {
 	state = state * 747796405u + 2891336453u;
 	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
 	word = (word >> 22u) ^ word;
 	return float(word >> 8u) * (1.0 / 16777216.0);
+}
+
+float rnd(inout uint state) {
+	if (g_dim < SOBOL_DIMS) {
+		uint group = g_dim >> 2u;
+		if (group != g_group) {
+			g_group = group;
+			g_group_values = shuffled_scrambled_sobol4(g_sobol_index, hash_combine(g_sobol_seed, group));
+		}
+		float v = g_group_values[g_dim & 3u];
+		g_dim++;
+		return v;
+	}
+	return rnd_pcg(state);
 }
 
 vec2 rnd2(inout uint state) {

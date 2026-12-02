@@ -52,7 +52,9 @@ func _ready() -> void:
 
 	_section("Sampling")
 	_spin("Samples per pixel (target, 0 = inf)", "target_samples", 0, 1000000, 1)
-	_spin("Samples per frame", "samples_per_frame", 1, 64, 1)
+	_spin("Target FPS (0 = fixed samples per frame)", "target_fps", 0, 240, 1)
+	_spin("Samples per frame (when target FPS = 0)", "samples_per_frame", 1, 64, 1)
+	_slider("Noise threshold (0 = off)", "noise_threshold", 0.0, 0.05, 0.0005)
 	_spin("Maximum bounces", "max_bounces", 0, 128, 1)
 	_check("Russian roulette", "russian_roulette")
 	_check("Next event estimation", "next_event_estimation")
@@ -183,7 +185,7 @@ func _on_stats(s: Dictionary) -> void:
 	var res: Vector2i = s.get("resolution", Vector2i.ZERO)
 	var txt := "Samples: %d / %s   (%s)\n" % [s.get("samples", 0), str(s.get("target", 0)) if s.get("target", 0) > 0 else "inf", s.get("status", "")]
 	txt += "Mean relative std. error: %.2f %%\n" % (100.0 * s.get("mean_relative_error", 0.0))
-	txt += "Pixels below 2%% error: %.1f %%\n" % (100.0 * s.get("converged_fraction", 0.0))
+	txt += "Pixels below threshold: %.1f %%   Samples/frame: %d\n" % [100.0 * s.get("converged_fraction", 0.0), s.get("spp_per_frame", 0)]
 	txt += "Frame: %.1f ms   Accumulation: %s\n" % [s.get("frame_ms", 0.0), s.get("mode", "")]
 	txt += "Resolution: %dx%d\n" % [res.x, res.y]
 	txt += "Triangles: %d  Instances: %d  Lights: %d (entries %d)\n" % [s.get("triangles", 0), s.get("instances", 0), s.get("lights", 0), s.get("light_entries", 0)]

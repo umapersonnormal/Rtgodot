@@ -16,9 +16,10 @@ const SHADER_PATHS := {
 	"accumulate": "res://path_tracing/shaders/accumulate.glsl",
 	"denoise": "res://path_tracing/shaders/denoise.glsl",
 	"display": "res://path_tracing/shaders/display.glsl",
+	"adaptive": "res://path_tracing/shaders/adaptive.glsl",
 }
 
-const UBO_SIZE := 400
+const UBO_SIZE := 416
 const GROUP := 8
 
 var rd: RenderingDevice
@@ -42,6 +43,7 @@ var height := 0
 var _img: Dictionary = {}
 var _frame_set: RID
 var _accum_sets: Array[RID] = [RID(), RID()]
+var _adaptive_sets: Array[RID] = [RID(), RID()] # [history index]
 var _denoise_sets: Array[RID] = [RID(), RID(), RID(), RID()] # [cur * 2 + direction]
 var _display_sets: Array[RID] = [RID(), RID(), RID(), RID()] # [cur * 2 + final dn index]
 var _cur := 0 # index of the history written this frame
@@ -286,6 +288,9 @@ func rt_update(meshes: Dictionary, mesh_ids: Array, instances: Array) -> void:
 		inst.id = i # gl_InstanceCustomIndexEXT = index in the instance buffer
 		inst.mask = 0xFF
 		inst.flags = RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT
+		if instances[i].size() > 2 and not instances[i][2]:
+			# No alpha-cutout material on this instance: skip the any-hit shader.
+			inst.flags |= RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_FORCE_OPAQUE_BIT
 		inst.hit_sbt_range = _rt_range
 		list.append(inst)
 	if list.is_empty():
@@ -412,6 +417,7 @@ func _make_image(format: int, w: int, h: int) -> RID:
 func _free_targets() -> void:
 	var sets: Array[RID] = [_frame_set, _rt_frame_set]
 	sets.append_array(_accum_sets)
+	sets.append_array(_adaptive_sets)
 	sets.append_array(_denoise_sets)
 	sets.append_array(_display_sets)
 	for s in sets:
@@ -448,18 +454,28 @@ func ensure_size(w: int, h: int) -> bool:
 		_img["count%d" % i] = _make_image(R32, w, h)
 		_img["dn%d" % i] = _make_image(F32, w, h)
 	_img["display"] = _make_image(RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, w, h)
+	_img["mask"] = _make_image(R32, w, h)
 	display_texture = _img["display"]
 
 	_frame_set = rd.uniform_set_create([
 		_image_uniform(0, _img["frame_color"]),
 		_image_uniform(1, _img["frame_nd"]),
 		_image_uniform(2, _img["frame_albedo"]),
+		_image_uniform(3, _img["mask"]),
 	], _shaders["path_trace"], 1)
+	for hist in 2:
+		_adaptive_sets[hist] = rd.uniform_set_create([
+			_ubo_uniform(),
+			_image_uniform(1, _img["accum%d" % hist]),
+			_image_uniform(2, _img["count%d" % hist]),
+			_image_uniform(3, _img["mask"]),
+		], _shaders["adaptive"], 0)
 	if rt_ok:
 		_rt_frame_set = rd.uniform_set_create([
 			_image_uniform(0, _img["frame_color"]),
 			_image_uniform(1, _img["frame_nd"]),
 			_image_uniform(2, _img["frame_albedo"]),
+			_image_uniform(3, _img["mask"]),
 		], _rt_shader, 1)
 	for cur in 2:
 		var prev := 1 - cur
@@ -532,6 +548,15 @@ func render(ubo_bytes: PackedByteArray, params: Dictionary) -> void:
 	var trace: bool = params.get("trace", true)
 	var spp: int = params.get("spp", 1)
 	var use_rt: bool = trace and params.get("use_rt", false) and rt_ready()
+	if trace:
+		# Adaptive sampling mask from the current history (before the flip).
+		var cl0 := rd.compute_list_begin()
+		rd.compute_list_bind_compute_pipeline(cl0, _pipelines["adaptive"])
+		rd.compute_list_bind_uniform_set(cl0, _adaptive_sets[_cur], 0)
+		var pm := _push([float(params.get("noise_threshold", 0.0)), float(params.get("min_samples", 16)), 0, 0])
+		rd.compute_list_set_push_constant(cl0, pm, pm.size())
+		rd.compute_list_dispatch(cl0, gx, gy, 1)
+		rd.compute_list_end()
 	if use_rt:
 		if _rt_scene_dirty or not rd.uniform_set_is_valid(_rt_scene_set):
 			_rebuild_rt_scene_set()

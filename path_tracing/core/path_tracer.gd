@@ -50,6 +50,17 @@ enum AccumulateMode { RESET = 0, PROGRESSIVE = 1, TEMPORAL = 2 }
 ## shader BVH otherwise. Both produce the same image.
 @export var hardware_ray_tracing: bool = false # EXPERIMENTAL: not validated yet, see README
 
+## Keeps the frame rate near this value by choosing how many samples are
+## traced per frame (resolution and bounces are never touched). 0 = use
+## samples_per_frame as a fixed value.
+@export_range(0, 240, 1) var target_fps: int = 30
+## Adaptive sampling ("noise threshold"): a pixel stops receiving samples once
+## the relative standard error of its whole 3x3 neighbourhood is below this
+## value (0.005 = 0.5 %). 0 = disabled.
+@export_range(0.0, 0.2, 0.0005) var noise_threshold: float = 0.005
+## Samples every pixel receives before adaptive sampling may stop it.
+@export_range(1, 4096, 1) var adaptive_min_samples: int = 32
+
 @export_group("Resolution")
 ## Internal render resolution relative to the viewport.
 @export_range(0.05, 2.0, 0.05) var resolution_scale: float = 1.0
@@ -128,6 +139,9 @@ var _env_retries := 0
 var _display_key: Array = []
 var _done_frames := 0
 var _frame_spp := 1
+var _auto_spp := 1.0
+var _adaptive_done := false
+var _sobol_base := 0
 var _history_valid := false
 var _init_requested := false
 var _stats_pending := false
@@ -242,7 +256,7 @@ func _settings_signature() -> Array:
 	return [max_bounces, russian_roulette, russian_roulette_start, next_event_estimation,
 			multiple_importance_sampling, firefly_clamp, godot_light_falloff, use_textures,
 			texture_size, depth_of_field, aperture_radius, focus_distance, environment_visible,
-			temporal_accumulation, hardware_ray_tracing]
+			temporal_accumulation, hardware_ray_tracing, noise_threshold, adaptive_min_samples]
 
 
 func _environment_signature(env: Environment) -> Array:
@@ -363,8 +377,19 @@ func _process(_delta: float) -> void:
 	if mode != AccumulateMode.PROGRESSIVE:
 		accumulated_samples = 0
 
-	var done := target_samples > 0 and accumulated_samples >= target_samples and mode == AccumulateMode.PROGRESSIVE
-	var spp := samples_per_frame
+	if mode != AccumulateMode.PROGRESSIVE:
+		_adaptive_done = false
+		last_stats["converged_fraction"] = 0.0
+	elif noise_threshold > 0.0 and accumulated_samples >= adaptive_min_samples and last_stats.get("converged_fraction", 0.0) >= 1.0:
+		_adaptive_done = true # every pixel reached the noise threshold
+	var done := mode == AccumulateMode.PROGRESSIVE and (_adaptive_done or (target_samples > 0 and accumulated_samples >= target_samples))
+	if target_fps > 0 and _trace_time_ms > 0.0 and not done:
+		var budget := 1000.0 / target_fps
+		if _trace_time_ms < budget * 0.8:
+			_auto_spp = minf(_auto_spp * 1.25 + 0.25, 64.0)
+		elif _trace_time_ms > budget * 1.1:
+			_auto_spp = maxf(_auto_spp * 0.75, 1.0)
+	var spp := int(_auto_spp) if target_fps > 0 else samples_per_frame
 	if target_samples > 0 and not done:
 		spp = mini(spp, target_samples - accumulated_samples) if mode == AccumulateMode.PROGRESSIVE else mini(spp, target_samples)
 
@@ -387,6 +412,8 @@ func _process(_delta: float) -> void:
 		flags |= 128
 
 	_frame_spp = spp
+	if mode == AccumulateMode.RESET:
+		_sobol_base = 0
 	var view_proj := proj * Projection(cam_xf.affine_inverse())
 	var ubo := _pack_frame_params(proj, cam_xf, _prev_view_proj if mode == AccumulateMode.TEMPORAL else view_proj,
 			_prev_cam_pos if mode == AccumulateMode.TEMPORAL else cam_xf.origin, size, flags)
@@ -407,7 +434,9 @@ func _process(_delta: float) -> void:
 		"denoise_blend": denoiser_strength,
 		"stats": want_stats,
 		"use_rt": hardware_ray_tracing and renderer.rt_ok,
-		"converged_threshold": 0.02,
+		"converged_threshold": noise_threshold if noise_threshold > 0.0 else 0.02,
+		"noise_threshold": noise_threshold if mode == AccumulateMode.PROGRESSIVE else 0.0,
+		"min_samples": adaptive_min_samples,
 	}
 	# Once converged, only re-run the (cheap) denoise/display passes when a
 	# display setting changes.
@@ -421,6 +450,7 @@ func _process(_delta: float) -> void:
 	if not done:
 		frame_index += 1
 		accumulated_samples += spp
+		_sobol_base += spp
 		_history_valid = true
 	_prev_cam_xform = cam_xf
 	_prev_proj = proj
@@ -446,6 +476,8 @@ func _process(_delta: float) -> void:
 	last_stats["backend"] = "hardware ray tracing (RT cores)" if hardware_ray_tracing and renderer.rt_ok else ("compute BVH (software)" + ("" if renderer.rt_ok else " - " + renderer.rt_error))
 	last_stats["environment"] = env_map.description
 	last_stats["mode"] = ["reset", "progressive", "temporal"][int(mode)]
+	last_stats["spp_per_frame"] = spp
+	last_stats["noise_threshold"] = noise_threshold
 	stats_updated.emit(last_stats)
 
 
@@ -498,6 +530,7 @@ func _pack_frame_params(proj: Projection, cam_xf: Transform3D, prev_vp: Projecti
 	_put4u(b, 352, (frame_index + random_seed * 1000003) & 0x3FFFFF, max_bounces, flags, russian_roulette_start)
 	_put4u(b, 368, collector.entry_count, collector.light_count, 1 if env_map.mirror_u else 0, collector.instance_count)
 	_put4u(b, 384, debug_view, tonemapper, _frame_spp, 0)
+	_put4u(b, 400, _sobol_base & 0x7FFFFFFF, random_seed & 0xFFFFFFFF, 0, 0)
 	return b
 
 
