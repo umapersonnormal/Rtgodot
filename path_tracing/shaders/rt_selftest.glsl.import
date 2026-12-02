@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://dmsorp3nr348f"
+path="res://.godot/imported/rt_selftest.glsl-67d86055ac7f71a9de070252f74d0f2a.res"
+
+[deps]
+
+source_file="res://path_tracing/shaders/rt_selftest.glsl"
+dest_files=["res://.godot/imported/rt_selftest.glsl-67d86055ac7f71a9de070252f74d0f2a.res"]
+
+[params]
+

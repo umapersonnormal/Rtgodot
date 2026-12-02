@@ -146,7 +146,99 @@ func _init_rt() -> void:
 	# One geometry per BLAS and SBT stride 1: every instance uses hit group 0.
 	_rt_range = rd.hit_sbt_range_alloc(_rt_sbt, 1)
 	rd.hit_sbt_range_update(_rt_sbt, _rt_range, 0, PackedInt32Array([0]))
+	var test_error := _rt_selftest()
+	if test_error != "":
+		rt_error = "RT self-test failed (" + test_error + "); using the compute BVH"
+		push_warning("PathTracer: " + rt_error)
+		return
 	rt_ok = true
+
+
+## Traces 4 rays against a quad instanced 2 m in front of the origin and checks
+## the results on the CPU (blocking readback, once at startup). Returns "" on
+## success or a short description of what the driver got wrong.
+func _rt_selftest() -> String:
+	var file := load("res://path_tracing/shaders/rt_selftest.glsl") as RDShaderFile
+	if file == null or file.get_base_error() != "":
+		return "self-test shader missing"
+	var sh := rd.shader_create_from_spirv(file.get_spirv(), "PathTracer_rt_selftest")
+	if not sh.is_valid():
+		return "self-test shader creation failed"
+	var res: Array[RID] = [sh]
+	var result := ""
+	var ps := RDPipelineShader.new()
+	ps.shader = sh
+	var hg := RDHitGroup.new()
+	hg.closest_hit_shader = ps
+	hg.any_hit_shader = ps
+	var pipe := rd.raytracing_pipeline_create([ps], [ps], [hg], 1)
+	if not pipe.is_valid():
+		rd.free_rid(sh)
+		return "self-test pipeline creation failed"
+	var sbt := rd.hit_sbt_create(pipe, 1)
+	var rng := rd.hit_sbt_range_alloc(sbt, 1)
+	rd.hit_sbt_range_update(sbt, rng, 0, PackedInt32Array([0]))
+	var as_input := RenderingDevice.BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT
+	var verts := PackedVector3Array([Vector3(-1, -1, 0), Vector3(1, -1, 0), Vector3(1, 1, 0), Vector3(-1, 1, 0)]).to_byte_array()
+	var idx := PackedInt32Array([0, 1, 2, 0, 2, 3]).to_byte_array()
+	var vb := rd.vertex_buffer_create(verts.size(), verts, as_input)
+	var ib := rd.index_buffer_create(6, RenderingDevice.INDEX_BUFFER_FORMAT_UINT32, idx, false, as_input)
+	res.append_array([vb, ib])
+	var g := RDAccelerationStructureGeometry.new()
+	g.vertex_buffer = vb
+	g.vertex_format = RenderingDevice.DATA_FORMAT_R32G32B32_SFLOAT
+	g.vertex_stride = 12
+	g.vertex_count = 4
+	g.index_buffer = ib
+	g.index_count = 6
+	g.flags = 0 # non-opaque, like the real path (any-hit runs)
+	var blas := rd.blas_create([g], 0)
+	if not blas.is_valid():
+		result = "BLAS creation failed"
+	else:
+		res.append(blas)
+		rd.blas_build(blas)
+		var tlas := rd.tlas_create(1, 0)
+		res.append(tlas)
+		var inst := RDAccelerationStructureInstance.new()
+		inst.blas = blas
+		inst.transform = Transform3D(Basis.IDENTITY, Vector3(0, 0, -2))
+		inst.id = 7
+		inst.mask = 0xFF
+		inst.flags = RenderingDevice.ACCELERATION_STRUCTURE_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT
+		inst.hit_sbt_range = rng
+		rd.tlas_build(tlas, [inst])
+		var zero := PackedByteArray()
+		zero.resize(64)
+		var out := rd.storage_buffer_create(64, zero)
+		res.append(out)
+		var u_tlas := _uniform(RenderingDevice.UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, [tlas])
+		var u_out := _uniform(RenderingDevice.UNIFORM_TYPE_STORAGE_BUFFER, 1, [out])
+		var uset := rd.uniform_set_create([u_tlas, u_out], sh, 0)
+		var rl := rd.raytracing_list_begin()
+		rd.raytracing_list_bind_raytracing_pipeline(rl, pipe)
+		rd.raytracing_list_bind_uniform_set(rl, uset, 0)
+		rd.raytracing_list_trace_rays(rl, 0, sbt, 4, 1, 1)
+		rd.raytracing_list_end()
+		var f := rd.buffer_get_data(out).to_float32_array() # flushes and waits
+		# Expected: ray 0 hits at t = 2, ray 1 hits at t = 2 / 0.9623, rays 2-3 miss.
+		var exp_t1 := 2.0 / Vector3(0.2, 0.2, -1.0).normalized().dot(Vector3(0, 0, -1))
+		if f.size() < 16:
+			result = "no data read back"
+		elif absf(f[0] - 2.0) > 1e-3 or absf(f[4] - exp_t1) > 1e-2:
+			result = "rays that should hit returned t=%.3f, %.3f (expected 2.000, %.3f)" % [f[0], f[4], exp_t1]
+		elif int(round(f[1])) != 7 or int(round(f[5])) != 7:
+			result = "wrong instance id %d, %d (expected 7)" % [int(f[1]), int(f[5])]
+		elif f[8] >= 0.0 or f[12] >= 0.0:
+			result = "rays that should miss returned hits t=%.3f, %.3f" % [f[8], f[12]]
+		if OS.has_environment("PT_RT_SELFTEST_FORCE_FAIL"):
+			result = "forced failure (PT_RT_SELFTEST_FORCE_FAIL)"
+		print("PathTracer RT self-test: ", "OK" if result == "" else result, "  raw=", f)
+	res.reverse()
+	for r in res:
+		if r.is_valid():
+			rd.free_rid(r) # freeing the shader also frees its pipeline and SBT
+	return result
 
 
 ## Updates hardware acceleration structures. `meshes` (mesh id -> data from
