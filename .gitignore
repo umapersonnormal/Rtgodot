@@ -4,3 +4,4 @@
 *.tmp
 /screenshots/*.png
 !/screenshots/.gdignore
+/build/

@@ -22,4 +22,8 @@ window/size/viewport_height=720
 
 [rendering]
 
+# Required by the PC exporter dialog. All textures of this project are imported
+# LOSSLESS with detect_3d/compress_to disabled, so nothing is VRAM-compressed.
+textures/vram_compression/import_s3tc_bptc=true
+
 renderer/rendering_method="forward_plus"
