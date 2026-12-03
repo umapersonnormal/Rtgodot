@@ -1,0 +1,82 @@
+[package]
+name = "luz"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Luz: a small game engine with a real-time GPU path tracer (Rust + wgpu), ported from the Godot path_tracing project"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["path-tracing", "wgpu", "game-engine", "rendering", "raytracing"]
+categories = ["rendering", "game-engines"]
+
+[lib]
+# rlib for the desktop binary and the tests, cdylib for Android (loaded by NativeActivity).
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "luz"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+env_logger = "0.11.12"
+glam = { version = "0.34", features = ["bytemuck"] }
+image = { version = "0.25.10", default-features = false, features = ["hdr", "png"] }
+log = "0.4.35"
+pollster = { version = "1.0.3", default-features = false }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "dx12"] }
+winit = "0.30"
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", features = ["android-native-activity"] }
+android_logger = "0.15"
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Pedantic lints that do not fit numeric rendering code.
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_lossless = "allow"
+many_single_char_names = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+module_name_repetitions = "allow"
+missing_panics_doc = "allow"
+float_cmp = "allow"
+suboptimal_flops = "allow"
+
+[profile.dev]
+# The BVH builder and scene packing are CPU heavy; keep debug builds usable.
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+[dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
+
+[package.metadata.android]
+package = "dev.luz.pathtracer"
+build_targets = ["aarch64-linux-android"]
+apk_name = "luz"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Luz Path Tracer"
+
+[package.metadata.android.application.activity]
+orientation = "landscape"
