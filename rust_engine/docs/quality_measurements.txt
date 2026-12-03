@@ -1,0 +1,45 @@
+# rel. RMSE and p99 are measured on the HDR estimate (before the display-time
+# denoiser), so they repeat across the denoiser rows; PSNR is measured on the
+# final 8-bit sRGB image, denoiser included. Times: lavapipe, 4 CPU cores.
+
+$ cargo run --release --example quality -- cornell 128 16384 4096 0.01
+scene cornell at 128x128
+reference: 16384 spp, 150.0s
+mode                                mean spp   time s  rel. RMSE  p99 error   PSNR dB
+16 spp raw                              16.0      0.4    0.02387    0.86213     31.78
+16 spp plain denoiser                   16.0      0.4    0.02387    0.86213     39.62
+16 spp denoiser (default)               16.0      0.4    0.02387    0.86213     39.40
+64 spp raw                              64.0      0.8    0.00842    0.39954     38.29
+64 spp plain denoiser                   64.0      0.8    0.00842    0.39954     42.18
+64 spp denoiser (default)               64.0      1.0    0.00842    0.39954     43.37
+256 spp raw                            256.0      2.4    0.00346    0.19006     44.81
+256 spp plain denoiser                 256.0      2.6    0.00346    0.19006     46.06
+256 spp denoiser (default)             256.0      2.5    0.00346    0.19006     47.14
+1024 spp raw                          1024.0      8.9    0.00137    0.09616     50.20
+1024 spp plain denoiser               1024.0      9.6    0.00137    0.09616     48.45
+1024 spp denoiser (default)           1024.0      9.4    0.00137    0.09616     50.54
+uniform 4096 spp                      4096.0     35.7    0.00073    0.05014     53.87
+adaptive (threshold 0.01)             3686.2     33.7    0.00080    0.05014     53.59
+uniform, same total samples           3686.9     30.3    0.00078    0.05250     53.65
+adaptive + denoiser (default)         3686.2     35.4    0.00080    0.05014     53.55
+
+$ cargo run --release --example quality -- gallery 160 8192 2048 0.01
+scene gallery at 160x160
+reference: 8192 spp, 150.9s
+mode                                mean spp   time s  rel. RMSE  p99 error   PSNR dB
+16 spp raw                              16.0      0.9    0.80743    0.49884     30.09
+16 spp plain denoiser                   16.0      0.6    0.80743    0.49884     30.95
+16 spp denoiser (default)               16.0      0.6    0.80743    0.49884     31.23
+64 spp raw                              64.0      1.5    0.59122    0.29329     32.80
+64 spp plain denoiser                   64.0      1.8    0.59122    0.29329     32.62
+64 spp denoiser (default)               64.0      1.4    0.59122    0.29329     33.75
+256 spp raw                            256.0      4.9    0.60763    0.21829     34.02
+256 spp plain denoiser                 256.0      5.5    0.60763    0.21829     34.23
+256 spp denoiser (default)             256.0      6.1    0.60763    0.21829     35.43
+1024 spp raw                          1024.0     19.5    0.36408    0.18619     34.02
+1024 spp plain denoiser               1024.0     23.0    0.36408    0.18619     33.43
+1024 spp denoiser (default)           1024.0     20.3    0.36408    0.18619     35.27
+uniform 2048 spp                      2048.0     47.3    0.25368    0.18621     34.04
+adaptive (threshold 0.01)             1246.6     39.5    0.25368    0.18621     34.04
+uniform, same total samples           1247.5     24.1    0.31676    0.17831     34.19
+adaptive + denoiser (default)         1246.6     42.7    0.25368    0.18621     35.68

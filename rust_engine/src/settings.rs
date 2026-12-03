@@ -104,8 +104,9 @@ pub struct RenderSettings {
     pub denoiser_fade_start: f32,
     /// Screen noise (8-bit levels) above which the denoiser applies fully.
     pub denoiser_fade_end: f32,
-    /// Confidence clamp: the denoised value is kept within this many standard
-    /// errors of the pixel's unbiased estimate (0 = no clamp).
+    /// Confidence clamp: the denoised value is kept within `k · (1 + 32 / n)`
+    /// standard errors of the pixel's unbiased estimate, `n` being its sample
+    /// count (0 = no clamp).
     pub denoiser_clamp_sigmas: f32,
     /// Exposure in stops.
     pub exposure_ev: f32,

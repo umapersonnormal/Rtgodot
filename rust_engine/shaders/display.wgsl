@@ -94,7 +94,9 @@ fn pixel_color(q: vec2i) -> vec3f {
             // errors of the pixel's own estimate. With few samples this leaves
             // the filter free; as samples accumulate it pins the result to the
             // unbiased estimate (e.g. anti-aliased light edges are not blurred).
-            let k = dp.denoise_fade.w * rel;
+            // The variance estimate itself is unreliable with few samples, so
+            // the interval widens there: k(n) = k * (1 + 32 / n).
+            let k = dp.denoise_fade.w * (1.0 + 32.0 / max(e.count, 1.0)) * rel;
             dn = clamp(dn, e.mean * max(1.0 - k, 0.0), e.mean * (1.0 + k));
         }
         c = mix(c, dn, dp.tone.w * fade);

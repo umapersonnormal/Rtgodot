@@ -114,8 +114,11 @@ pub struct PackedScene {
     pub light_entries: Vec<GpuLightEntry>,
     /// Selection probability of the environment.
     pub env_pmf: f32,
-    /// Sum of the power estimates of all lights.
+    /// Normalization of the emissive triangle selection pmf:
+    /// `pmf = π · L · area · sides / total_power` (recomputed by the shader for MIS).
     pub total_power: f32,
+    /// True when the light distribution has at least one entry.
+    pub has_lights: bool,
     /// Baked environment.
     pub env: EnvMap,
     /// Number of emissive triangles.
@@ -143,6 +146,7 @@ impl Default for PackedScene {
             light_entries: Vec::new(),
             env_pmf: 0.0,
             total_power: 0.0,
+            has_lights: false,
             env: EnvMap::from_texels(1, 1, &[Vec3::ZERO]),
             emissive_count: 0,
             bounds: Aabb::EMPTY,
@@ -306,12 +310,29 @@ impl PackedScene {
         if self.bounds.is_empty() { 1.0 } else { (0.5 * (self.bounds.max - self.bounds.min).length()).max(1.0) }
     }
 
+    /// Builds the light selection distribution.
+    ///
+    /// Lights form two groups, each chosen with a fixed probability (½ each
+    /// when both exist), like the infinite-light split of PBRT-v4's light
+    /// sampler: infinite lights (sky, sun) weighted by the irradiance they
+    /// give, local lights (point, spot, rectangles, emissive triangles) by
+    /// emitted power. Weighting everything by power alone needs a "power" for
+    /// infinite lights that grows with the scene size (π R² E), and in large
+    /// outdoor scenes local lights were then almost never sampled (0.2 % for
+    /// the pavilion panel of the gallery), leaving dark speckles under it.
+    /// Any distribution keeps the estimator unbiased; this one only lowers
+    /// the variance.
     fn pack_lights(&mut self, scene: &Scene) {
-        let radius = self.scene_radius();
-        let mut powers: Vec<(u32, u32, f32)> = Vec::new(); // (kind, index, power)
+        let mut infinite: Vec<(u32, u32, f32)> = Vec::new(); // (kind, index, weight)
+        let mut local: Vec<(u32, u32, f32)> = Vec::new();
         self.lights.clear();
         for l in scene.lights() {
-            powers.push((ENTRY_LIGHT, self.lights.len() as u32, l.power(radius).max(0.0)));
+            let entry = (ENTRY_LIGHT, self.lights.len() as u32, l.power().max(0.0));
+            if l.is_infinite() {
+                infinite.push(entry);
+            } else {
+                local.push(entry);
+            }
             self.lights.push(l.to_gpu(0.0));
         }
         self.analytic_count = self.lights.len() as u32;
@@ -340,7 +361,7 @@ impl PackedScene {
                     n = -n;
                 }
                 let power = std::f32::consts::PI * lpow * area * sides;
-                powers.push((ENTRY_TRI, self.lights.len() as u32, power));
+                local.push((ENTRY_TRI, self.lights.len() as u32, power));
                 self.lights.push(GpuLight {
                     v: [
                         [p[0].x, p[0].y, p[0].z, inst.material.0 as f32],
@@ -355,24 +376,33 @@ impl PackedScene {
             }
         }
         self.emissive_count = emissive;
-        let env_power = if self.env.average_f > 0.0 {
-            self.env.average_luminance * scene.sky().intensity * std::f32::consts::PI * std::f32::consts::PI * radius * radius
-        } else {
-            0.0
-        };
-        if env_power > 0.0 {
-            powers.push((ENTRY_ENV, 0, env_power));
+        // Irradiance of the sky on an upward facing surface: π · average radiance.
+        let env_weight =
+            if self.env.average_f > 0.0 { self.env.average_luminance * scene.sky().intensity * std::f32::consts::PI } else { 0.0 };
+        if env_weight > 0.0 {
+            infinite.push((ENTRY_ENV, 0, env_weight));
         }
-        let total: f64 = powers.iter().map(|p| f64::from(p.2)).sum();
-        self.total_power = total as f32;
+        let sum = |g: &[(u32, u32, f32)]| g.iter().map(|p| f64::from(p.2.max(0.0))).sum::<f64>();
+        let (infinite_total, local_total) = (sum(&infinite), sum(&local));
+        let (infinite_share, local_share) = match (infinite_total > 0.0, local_total > 0.0) {
+            (true, true) => (0.5, 0.5),
+            (true, false) => (1.0, 0.0),
+            (false, true) => (0.0, 1.0),
+            (false, false) => (0.0, 0.0),
+        };
+        self.total_power = if local_share > 0.0 { (local_total / local_share) as f32 } else { 0.0 };
+        self.has_lights = infinite_share + local_share > 0.0;
         self.light_entries.clear();
         self.env_pmf = 0.0;
         let mut acc = 0.0_f64;
-        for &(kind, index, power) in &powers {
-            if power <= 0.0 || total <= 0.0 {
+        let weighted = infinite
+            .iter()
+            .map(|&(k, i, w)| (k, i, f64::from(w.max(0.0)) * infinite_share / infinite_total.max(1e-300)))
+            .chain(local.iter().map(|&(k, i, w)| (k, i, f64::from(w.max(0.0)) * local_share / local_total.max(1e-300))));
+        for (kind, index, pmf) in weighted {
+            if pmf <= 0.0 {
                 continue;
             }
-            let pmf = f64::from(power) / total;
             acc += pmf;
             self.light_entries.push(GpuLightEntry { kind, index, pmf: pmf as f32, cdf: acc as f32 });
             match kind {
@@ -395,7 +425,7 @@ impl PackedScene {
     /// Number of usable light entries (the buffer always holds at least one).
     #[must_use]
     pub fn light_entry_count(&self) -> u32 {
-        if self.total_power > 0.0 { self.light_entries.len() as u32 } else { 0 }
+        if self.has_lights { self.light_entries.len() as u32 } else { 0 }
     }
 
     /// Environment buffer contents (at least one element).

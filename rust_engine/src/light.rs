@@ -76,14 +76,15 @@ pub struct GpuLight {
 }
 
 impl Light {
-    /// Approximate emitted power used to build the light selection
-    /// distribution. `scene_radius` bounds infinitely distant lights.
+    /// Weight of the light in the light selection distribution: emitted power
+    /// for local lights, irradiance for the (infinitely distant) sun, which is
+    /// only compared with other infinite lights (see [`Self::is_infinite`]).
     /// Only the ratios matter; any positive value keeps the estimator unbiased.
     #[must_use]
-    pub fn power(&self, scene_radius: f32) -> f32 {
+    pub fn power(&self) -> f32 {
         let lum = crate::material::luminance;
         match *self {
-            Self::Directional { irradiance, .. } => lum(irradiance) * std::f32::consts::PI * scene_radius * scene_radius,
+            Self::Directional { irradiance, .. } => lum(irradiance),
             Self::Point { intensity, .. } => 4.0 * std::f32::consts::PI * lum(intensity),
             Self::Spot { intensity, angle_deg, .. } => {
                 let omc = 1.0 - angle_deg.to_radians().cos();
@@ -91,6 +92,12 @@ impl Light {
             }
             Self::Rect { half_u, half_v, radiance, .. } => 4.0 * half_u.cross(half_v).length() * std::f32::consts::PI * lum(radiance),
         }
+    }
+
+    /// True for infinitely distant lights (the sun).
+    #[must_use]
+    pub fn is_infinite(&self) -> bool {
+        matches!(self, Self::Directional { .. })
     }
 
     /// Packs the light (selection pmf in `color.w`).

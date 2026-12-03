@@ -174,3 +174,51 @@ fn compacted_dispatch_samples_every_active_pixel_once() {
         assert!(out.stats.done);
     }
 }
+
+/// Scene with sky, sun, point light and an emissive quad; `on` switches them.
+fn mixed_lights(on: [bool; 4]) -> Scene {
+    let [sky, sun, point, quad] = on;
+    let mut scene = Scene::new();
+    scene.add_object(Mesh::plane(12.0, 12.0, 1, 1.0), Material::diffuse(Vec3::splat(0.5)), Affine3A::IDENTITY).unwrap();
+    scene
+        .add_object(
+            Mesh::uv_sphere(0.5, 48, 24),
+            Material::plastic(Vec3::new(0.7, 0.3, 0.2), 0.3),
+            Affine3A::from_translation(Vec3::new(0.4, 0.5, -0.3)),
+        )
+        .unwrap();
+    let emission = if quad { 4.0 } else { 0.0 };
+    scene
+        .add_object(
+            Mesh::quad(Vec3::new(-0.8, 2.0, 0.0), Vec3::X * 0.4, Vec3::Z * 0.4, Vec3::NEG_Y),
+            Material { emission: Vec3::new(1.0, 0.9, 0.7) * emission, ..Material::diffuse(Vec3::ZERO) },
+            Affine3A::IDENTITY,
+        )
+        .unwrap();
+    let k = |on: bool| if on { 1.0 } else { 0.0 };
+    scene.add_light(Light::Point { position: Vec3::new(1.2, 1.5, 0.8), intensity: Vec3::splat(3.0 * k(point)), radius: 0.0 });
+    scene.add_light(Light::Directional {
+        direction: Vec3::new(-0.3, -1.0, -0.4).normalize(),
+        irradiance: Vec3::splat(2.0 * k(sun)),
+        angular_diameter_deg: 0.53,
+    });
+    scene.set_sky(Sky { source: SkySource::Uniform(Vec3::new(0.4, 0.5, 0.7)), intensity: k(sky), visible: false });
+    scene.camera = Camera { position: Vec3::new(0.0, 3.0, 3.0), fov_y_deg: 50.0, ..Camera::default() };
+    scene.camera.look_at(Vec3::ZERO);
+    scene
+}
+
+#[test]
+fn light_selection_is_unbiased_with_mixed_lights() {
+    // Radiance is linear in the emitters: the image with every light on must
+    // equal the sum of the images with one light on, whatever probability the
+    // light selection gives each one (infinite and local light groups).
+    let s = settings(48, 512);
+    let Some(all) = centre_mean(&mixed_lights([true; 4]), &s, 32) else { return };
+    let mut sum = Vec3::ZERO;
+    for i in 0..4 {
+        let on = [0, 1, 2, 3].map(|j| i == j);
+        sum += centre_mean(&mixed_lights(on), &s, 32).unwrap();
+    }
+    assert_close(all, sum, 0.01);
+}

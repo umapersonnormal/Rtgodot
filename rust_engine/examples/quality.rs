@@ -5,9 +5,10 @@
 //! * `uniform`: every pixel gets the same number of samples,
 //! * `adaptive`: noise threshold on (pixels stop once their relative
 //!   standard error is below the threshold),
-//! * `adaptive + denoiser`: the default interactive configuration,
-//! and the denoiser (plain vs. the default noise-faded, clamped one) at
-//! several sample counts.
+//! * `adaptive + denoiser`: the default interactive configuration.
+//!
+//! It also compares the denoiser (plain vs. the default noise-faded, clamped
+//! one) at several sample counts.
 //!
 //! `cargo run --release --example quality -- [scene] [size] [ref_spp] [spp] [threshold]`
 
