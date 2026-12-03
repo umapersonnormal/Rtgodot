@@ -80,3 +80,6 @@ label = "Luz Path Tracer"
 
 [package.metadata.android.application.activity]
 orientation = "landscape"
+# Handle every configuration change in-process: NativeActivity must not be
+# recreated (density, layout, keyboard, dark mode, ...) while the GPU renders.
+config_changes = "orientation|keyboardHidden|keyboard|navigation|screenSize|smallestScreenSize|screenLayout|density|uiMode|layoutDirection|fontScale|locale"
