@@ -124,26 +124,44 @@ fn disk(p: vec2f, c: vec2f, r: f32) -> f32 {
     return 1.0 - smoothstep(r - 1.5, r, length(p - c));
 }
 
+// Display colour of one internal pixel (tonemapped unless a debug view).
+fn shaded(q: vec2i) -> vec3f {
+    let pc = pixel_color(q);
+    return select(tonemap(pc), pc, u32(dp.tone.z) != 0u);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let target_px = in.pos.xy;
     let internal = dp.sizes.xy;
     let ratio = internal / dp.sizes.zw;
-    // Box filter over the footprint of this window pixel (down-sampling), or
-    // nearest neighbour when up-sampling.
-    let start = target_px * ratio - 0.5 * ratio;
-    let taps = vec2i(clamp(ceil(ratio), vec2f(1.0), vec2f(4.0)));
     var c = vec3f(0.0);
-    let view = u32(dp.tone.z);
-    for (var j = 0; j < taps.y; j++) {
-        for (var i = 0; i < taps.x; i++) {
-            let f = start + (vec2f(f32(i), f32(j)) + 0.5) * ratio / vec2f(taps);
-            let q = clamp(vec2i(floor(f)), vec2i(0), vec2i(internal) - 1);
-            let pc = pixel_color(q);
-            c += select(tonemap(pc), pc, view != 0u);
+    if (ratio.x < 0.999 && ratio.y < 0.999) {
+        // Up-sampling (e.g. a phone at 50 % internal resolution): bilinear
+        // filter between the 4 nearest internal pixels, after tonemapping,
+        // instead of blocky nearest neighbour.
+        let f = target_px * ratio - 0.5;
+        let b = vec2i(floor(f));
+        let w = f - floor(f);
+        let lim = vec2i(internal) - 1;
+        let c00 = shaded(clamp(b, vec2i(0), lim));
+        let c10 = shaded(clamp(b + vec2i(1, 0), vec2i(0), lim));
+        let c01 = shaded(clamp(b + vec2i(0, 1), vec2i(0), lim));
+        let c11 = shaded(clamp(b + vec2i(1, 1), vec2i(0), lim));
+        c = mix(mix(c00, c10, w.x), mix(c01, c11, w.x), w.y);
+    } else {
+        // Box filter over the footprint of this window pixel (down-sampling,
+        // e.g. a 4K render in a smaller window).
+        let start = target_px * ratio - 0.5 * ratio;
+        let taps = vec2i(clamp(ceil(ratio), vec2f(1.0), vec2f(4.0)));
+        for (var j = 0; j < taps.y; j++) {
+            for (var i = 0; i < taps.x; i++) {
+                let f = start + (vec2f(f32(i), f32(j)) + 0.5) * ratio / vec2f(taps);
+                c += shaded(clamp(vec2i(floor(f)), vec2i(0), vec2i(internal) - 1));
+            }
         }
+        c /= f32(taps.x * taps.y);
     }
-    c /= f32(taps.x * taps.y);
 
     // Touch controls overlay (mobile).
     if (dp.joystick.w > 0.5) {

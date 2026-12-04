@@ -91,6 +91,7 @@ struct Gpu {
     config: wgpu::SurfaceConfiguration,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct App {
     config: AppConfig,
     settings: RenderSettings,
@@ -111,6 +112,11 @@ struct App {
     fps_frames: u32,
     four_k: bool,
     animations: bool,
+    /// The image is converged and nothing moves: no rendering until the next
+    /// input event (no GPU work, so the phone does not heat up and throttle).
+    idle: bool,
+    /// First frame after idling: its frame time is not a measurement.
+    woke: bool,
     shots: u32,
     error: Option<Box<dyn std::error::Error>>,
 }
@@ -141,6 +147,8 @@ pub fn run_with_event_loop(event_loop: EventLoop<()>, config: AppConfig) -> Resu
         settings: config.settings.clone(),
         four_k: config.fixed_resolution.is_some(),
         animations: config.animations,
+        idle: false,
+        woke: false,
         config,
         scene,
         controller,
@@ -348,11 +356,23 @@ impl App {
         }
     }
 
+    /// Leaves the idle state (any input event).
+    fn wake(&mut self) {
+        if self.idle {
+            self.idle = false;
+            self.woke = true;
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
+        }
+    }
+
     fn frame(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
-        self.frame_ms = dt * 1000.0;
+        self.frame_ms = if self.woke { 0.0 } else { dt * 1000.0 };
+        self.woke = false;
         self.fps_frames += 1;
 
         let look = self.desktop.take_look() + self.touch.take_look();
@@ -383,6 +403,7 @@ impl App {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut overlay: Overlay = self.touch.overlay();
         overlay.progress_bar = !stats.done;
+        self.idle = stats.done && !self.animations && !self.touch.active() && !self.desktop.intent().is_moving();
         let mut enc = renderer.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present") });
         renderer.encode_display(&mut enc, &view, (gpu.config.width, gpu.config.height), &self.settings, &overlay);
         renderer.queue().submit([enc.finish()]);
@@ -446,6 +467,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.wake();
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => self.resize(size.width, size.height),
@@ -496,14 +520,20 @@ impl ApplicationHandler for App {
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
             if self.captured {
+                self.wake();
                 self.desktop.mouse_motion(Vec2::new(delta.0 as f32, delta.1 as f32));
             }
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.idle {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        } else {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if let Some(w) = &self.window {
+                w.request_redraw();
+            }
         }
     }
 }

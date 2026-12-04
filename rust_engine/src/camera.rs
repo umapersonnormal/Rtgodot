@@ -110,6 +110,14 @@ pub struct MoveIntent {
     pub run: bool,
 }
 
+impl MoveIntent {
+    /// Whether any movement is requested.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        self.right != 0.0 || self.up != 0.0 || self.forward != 0.0
+    }
+}
+
 /// First-person controller: free flight, or walking on the ground with a
 /// simple collision against the scene (rays against the same BVH the GPU uses).
 #[derive(Clone, Debug, PartialEq)]

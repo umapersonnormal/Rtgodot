@@ -119,6 +119,12 @@ pub struct TouchControls {
 const RUN_THRESHOLD: f32 = 0.92;
 
 impl TouchControls {
+    /// Whether a finger is on the screen.
+    #[must_use]
+    pub fn active(&self) -> bool {
+        !self.fingers.is_empty()
+    }
+
     /// Creates the controls for a window of `size` physical pixels and a
     /// display `scale_factor` (physical pixels per logical pixel).
     #[must_use]

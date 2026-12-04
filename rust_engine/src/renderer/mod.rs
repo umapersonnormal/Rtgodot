@@ -196,6 +196,11 @@ pub struct Renderer {
     denoised_valid: Option<(u32, bool, [u32; 4])>,
     final_dn: usize,
     auto_spp: f32,
+    /// Samples per frame while the camera moves (own controller, so the first
+    /// moving frame is not as long as a still one: no hitch when walking starts).
+    auto_spp_moving: f32,
+    /// Whether the previous frame was a moving (reprojected) one.
+    last_frame_moving: bool,
     stats: RenderStats,
     frames_since_stats: u32,
     max_texture_dimension: u32,
@@ -503,6 +508,8 @@ impl Renderer {
             denoised_valid: None,
             final_dn: 0,
             auto_spp: 1.0,
+            auto_spp_moving: 1.0,
+            last_frame_moving: false,
             stats: RenderStats::default(),
             frames_since_stats: 0,
             max_texture_dimension,
@@ -890,15 +897,21 @@ impl Renderer {
             && (self.adaptive_done || (settings.target_samples > 0 && self.accumulated >= settings.target_samples));
 
         // Samples this frame: FPS target adjusts the count (never the resolution).
-        if settings.target_fps > 0.0 && frame_ms > 0.0 && !done {
+        // Moving and still frames have separate controllers, and a controller
+        // only learns from a previous frame of its own kind.
+        let moving = mode == Mode::Reproject;
+        let same_kind = moving == self.last_frame_moving;
+        self.last_frame_moving = moving;
+        let auto = if moving { &mut self.auto_spp_moving } else { &mut self.auto_spp };
+        if settings.target_fps > 0.0 && frame_ms > 0.0 && same_kind && !done {
             let budget = 1000.0 / settings.target_fps;
             if frame_ms < budget * 0.8 {
-                self.auto_spp = (self.auto_spp * 1.25 + 0.25).min(MAX_SAMPLES_PER_FRAME as f32);
+                *auto = (*auto * 1.25 + 0.25).min(MAX_SAMPLES_PER_FRAME as f32);
             } else if frame_ms > budget * 1.1 {
-                self.auto_spp = (self.auto_spp * 0.75).max(1.0);
+                *auto = (*auto * 0.75).max(1.0);
             }
         }
-        let mut spp = if settings.target_fps > 0.0 { self.auto_spp as u32 } else { settings.samples_per_frame };
+        let mut spp = if settings.target_fps > 0.0 { *auto as u32 } else { settings.samples_per_frame };
         spp = spp.clamp(1, MAX_SAMPLES_PER_FRAME);
         if settings.target_samples > 0 && !done {
             spp = spp.min(settings.target_samples.saturating_sub(self.accumulated).max(1));
