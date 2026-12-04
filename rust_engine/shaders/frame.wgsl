@@ -10,6 +10,7 @@ const FLAG_RR: u32 = 4u;
 const FLAG_DOF: u32 = 8u;
 const FLAG_ENV_VISIBLE: u32 = 16u;
 const FLAG_HOLD_VALID: u32 = 32u;
+const FLAG_CACHE: u32 = 64u; // read the pre-computed lighting (cache.wgsl)
 
 struct FrameParams {
     cam_pos: vec4f,    // xyz eye, w = lens (aperture) radius

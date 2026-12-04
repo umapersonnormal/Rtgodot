@@ -27,8 +27,8 @@ use glam::Vec2;
 use crate::camera::CameraFrame;
 use crate::gpu_scene::{Changes, PackedScene};
 use crate::scene::Scene;
-use crate::settings::{RenderSettings, Tonemapper};
-use params::{DisplayParams, FrameParams, PassParams};
+use crate::settings::{BakeQuality, RenderSettings, Tonemapper};
+use params::{CacheParams, DisplayParams, FrameParams, PassParams};
 
 /// Errors of the renderer.
 #[derive(Debug)]
@@ -92,6 +92,41 @@ pub struct RenderStats {
     pub height: u32,
 }
 
+/// State of the pre-computed lighting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CacheStatus {
+    /// The GPU has fewer than 9 storage buffers per shader stage.
+    Unsupported,
+    /// Nothing baked yet.
+    Empty,
+    /// Baking: fraction done.
+    Baking(f32),
+    /// Baked and in use (when [`RenderSettings::use_cache`] is on).
+    Ready {
+        /// Cell size in world units.
+        cell_size: f32,
+        /// GPU memory of the table in bytes.
+        bytes: u64,
+    },
+    /// The scene changed after the bake: not used until baked again.
+    Stale,
+}
+
+/// GPU side of the pre-computed lighting cache.
+struct CacheGpu {
+    buffer: wgpu::Buffer,
+    ubo: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    params: CacheParams,
+}
+
+/// A bake in progress.
+struct BakeJob {
+    done: u64,
+    total: u64,
+    batch: u32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
     Clear,
@@ -144,6 +179,8 @@ struct Pipelines {
     args: wgpu::ComputePipeline,
     denoise: wgpu::ComputePipeline,
     display: wgpu::RenderPipeline,
+    /// Pre-computed lighting bake (only when the cache is supported).
+    bake: Option<wgpu::ComputePipeline>,
 }
 
 struct Layouts {
@@ -157,6 +194,7 @@ struct Layouts {
     denoise: wgpu::BindGroupLayout,
     pass: wgpu::BindGroupLayout,
     display: wgpu::BindGroupLayout,
+    cache: wgpu::BindGroupLayout,
 }
 
 /// The path tracer.
@@ -204,6 +242,18 @@ pub struct Renderer {
     stats: RenderStats,
     frames_since_stats: u32,
     max_texture_dimension: u32,
+    // pre-computed lighting
+    cache_supported: bool,
+    cache: Option<CacheGpu>,
+    bake: Option<BakeJob>,
+    /// Baked and up to date with the scene.
+    cache_ready: bool,
+    /// Baked, but the scene changed since.
+    cache_stale: bool,
+    /// Whether the last frame read the cache (a change restarts the image).
+    cache_active_last: bool,
+    /// Bake rays per frame (adjusted to the frame time).
+    auto_bake: f32,
 }
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -386,8 +436,11 @@ impl Renderer {
                     texture_entry(6, fs, D2),
                 ],
             ),
+            cache: bgl("cache", &[rw_storage_entry(0, false), uniform_entry(1, cs, false)]),
         };
-        let pipelines = Self::create_pipelines(&device, &layouts, output_format);
+        // The cache is a 9th storage buffer for the path tracing pass.
+        let cache_supported = device.limits().max_storage_buffers_per_shader_stage > SCENE_BUFFERS as u32;
+        let pipelines = Self::create_pipelines(&device, &layouts, output_format, cache_supported);
 
         let frame_ubo = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame params"),
@@ -474,6 +527,8 @@ impl Renderer {
             .collect();
         let scene_bg = Self::create_scene_bind_group(&device, &layouts.scene, &frame_ubo, &sobol_ubo, &scene_buffers);
         let max_texture_dimension = device.limits().max_texture_dimension_2d;
+        // An empty one-entry table until the first bake (every lookup misses).
+        let cache = cache_supported.then(|| Self::create_cache(&device, &layouts.cache, 1, CacheParams::default()));
         Self {
             device,
             queue,
@@ -513,16 +568,148 @@ impl Renderer {
             stats: RenderStats::default(),
             frames_since_stats: 0,
             max_texture_dimension,
+            cache_supported,
+            cache,
+            bake: None,
+            cache_ready: false,
+            cache_stale: false,
+            cache_active_last: false,
+            auto_bake: 65_536.0,
         }
     }
 
-    fn create_pipelines(device: &wgpu::Device, l: &Layouts, output_format: wgpu::TextureFormat) -> Pipelines {
-        let compute = |label: &str, src: String, group0: &wgpu::BindGroupLayout, group1: &wgpu::BindGroupLayout| {
+    fn create_cache(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, entries: u32, params: CacheParams) -> CacheGpu {
+        // New buffers are zero filled: an empty table.
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lighting cache"),
+            size: u64::from(entries) * 20,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let ubo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cache params"),
+            size: std::mem::size_of::<CacheParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cache"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: ubo.as_entire_binding() },
+            ],
+        });
+        CacheGpu { buffer, ubo, bg, params }
+    }
+
+    /// Starts pre-computing the lighting of the whole scene (every surface,
+    /// seen by the camera or not). The work is spread over the next calls to
+    /// [`Self::render_frame`], which show the previous image meanwhile; the
+    /// path tracer then reads the result (see `shaders/cache.wgsl`).
+    /// Does nothing when the cache is not supported or the scene is empty.
+    pub fn start_bake(&mut self, scene: &Scene, quality: BakeQuality) {
+        if !self.cache_supported {
+            return;
+        }
+        let bounds = scene.bounds();
+        let area = scene.surface_area();
+        if bounds.is_empty() || area <= 0.0 {
+            return;
+        }
+        let cell = (area / quality.cells()).sqrt().max(1e-4);
+        let limits = self.device.limits();
+        let max_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let mut entries = quality.entries();
+        while u64::from(entries) * 20 > max_bytes && entries > 1 << 12 {
+            entries /= 2;
+        }
+        // A small margin so that rays start outside the outermost surfaces too.
+        let margin = (bounds.max - bounds.min) * 0.01 + glam::Vec3::splat(cell);
+        let (lo, hi) = (bounds.min - margin, bounds.max + margin);
+        let params = CacheParams { bmin: [lo.x, lo.y, lo.z, cell], bmax: [hi.x, hi.y, hi.z, 0.0], info: [0, 0x5eed, 0, 0] };
+        self.cache = Some(Self::create_cache(&self.device, &self.layouts.cache, entries, params));
+        self.bake = Some(BakeJob { done: 0, total: quality.rays(), batch: 0 });
+        self.cache_ready = false;
+        self.cache_stale = false;
+    }
+
+    /// Stops a bake in progress (the partial result is discarded).
+    pub fn cancel_bake(&mut self) {
+        if self.bake.take().is_some() {
+            self.cache = self.cache_supported.then(|| Self::create_cache(&self.device, &self.layouts.cache, 1, CacheParams::default()));
+        }
+    }
+
+    /// Whether a bake is in progress.
+    #[must_use]
+    pub fn is_baking(&self) -> bool {
+        self.bake.is_some()
+    }
+
+    /// State of the pre-computed lighting.
+    #[must_use]
+    pub fn cache_status(&self) -> CacheStatus {
+        if !self.cache_supported {
+            CacheStatus::Unsupported
+        } else if let Some(job) = &self.bake {
+            CacheStatus::Baking(job.done as f32 / job.total as f32)
+        } else if self.cache_stale {
+            CacheStatus::Stale
+        } else if self.cache_ready {
+            let c = self.cache.as_ref().expect("cache");
+            CacheStatus::Ready { cell_size: c.params.bmin[3], bytes: c.buffer.size() }
+        } else {
+            CacheStatus::Empty
+        }
+    }
+
+    /// Waits until the GPU has finished all submitted work.
+    pub fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    }
+
+    /// Runs one slice of the bake (`frame_ms` tunes the slice to the frame
+    /// budget; 0 = offline, large slices).
+    fn bake_step(&mut self, settings: &RenderSettings, frame_ms: f32) {
+        const MAX_THREADS: f32 = 65_535.0 * 64.0;
+        if settings.target_fps > 0.0 && frame_ms > 0.0 {
+            let budget = 1000.0 / settings.target_fps;
+            if frame_ms < budget * 0.8 {
+                self.auto_bake = (self.auto_bake * 1.25).min(MAX_THREADS);
+            } else if frame_ms > budget * 1.1 {
+                self.auto_bake = (self.auto_bake * 0.75).max(4096.0);
+            }
+        }
+        let (Some(job), Some(cache), Some(pipeline)) = (&mut self.bake, &mut self.cache, &self.pipelines.bake) else { return };
+        let want = if settings.target_fps > 0.0 { self.auto_bake } else { MAX_THREADS / 4.0 };
+        let threads = (want as u64).min(job.total - job.done).max(1) as u32;
+        cache.params.info = [job.batch, 0x5eed, threads, 0];
+        self.queue.write_buffer(&cache.ubo, 0, bytemuck::bytes_of(&cache.params));
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bake") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bake"), timestamp_writes: None });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.scene_bg, &[]);
+            pass.set_bind_group(3, &cache.bg, &[]);
+            pass.dispatch_workgroups(threads.div_ceil(64), 1, 1);
+        }
+        self.queue.submit([enc.finish()]);
+        job.done += u64::from(threads);
+        job.batch += 1;
+        if job.done >= job.total {
+            self.bake = None;
+            self.cache_ready = true;
+        }
+    }
+
+    fn create_pipelines(device: &wgpu::Device, l: &Layouts, output_format: wgpu::TextureFormat, cache: bool) -> Pipelines {
+        let compute_with = |label: &str, src: String, groups: &[Option<&wgpu::BindGroupLayout>]| {
             let module = device
                 .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[Some(group0), Some(group1), Some(&l.pass)],
+                bind_group_layouts: groups,
                 immediate_size: 0,
             });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -533,6 +720,9 @@ impl Renderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
+        };
+        let compute = |label: &str, src: String, group0: &wgpu::BindGroupLayout, group1: &wgpu::BindGroupLayout| {
+            compute_with(label, src, &[Some(group0), Some(group1), Some(&l.pass)])
         };
         let display_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("display"),
@@ -565,7 +755,12 @@ impl Renderer {
             cache: None,
         });
         Pipelines {
-            trace: compute("trace", shaders::trace(), &l.scene, &l.trace),
+            trace: if cache {
+                compute_with("trace", shaders::trace(true), &[Some(&l.scene), Some(&l.trace), Some(&l.pass), Some(&l.cache)])
+            } else {
+                compute("trace", shaders::trace(false), &l.scene, &l.trace)
+            },
+            bake: cache.then(|| compute_with("bake", shaders::bake(), &[Some(&l.scene), None, None, Some(&l.cache)])),
             guide: compute("guide", shaders::guide(), &l.scene, &l.guide),
             reproject: compute("reproject", shaders::reproject(), &l.frame, &l.reproject),
             adaptive: compute("adaptive", shaders::adaptive(), &l.frame, &l.adaptive),
@@ -851,11 +1046,22 @@ impl Renderer {
     pub fn render_frame(&mut self, scene: &Scene, settings: &RenderSettings, frame_ms: f32) -> Result<RenderStats, RendererError> {
         self.poll_stats();
         let changes = self.sync_scene(scene, settings.env_resolution);
+        if changes.any() {
+            // The cache describes the scene as it was baked.
+            if self.bake.as_ref().is_some_and(|j| j.done > 0) {
+                self.cancel_bake();
+            } else if self.cache_ready {
+                self.cache_stale = true;
+            }
+        }
+        let cache_active = self.cache_ready && !self.cache_stale && self.bake.is_none() && settings.use_cache;
+        let cache_switched = cache_active != self.cache_active_last;
+        self.cache_active_last = cache_active;
         let resized = self.ensure_targets(settings.width, settings.height, settings.temporal)?;
         let key = settings.image_key();
         let aspect = settings.width as f32 / settings.height as f32;
         let cam = scene.camera.frame(aspect);
-        let reset = changes.any() || resized || self.image_key != Some(key) || !self.history_valid;
+        let reset = changes.any() || resized || cache_switched || self.image_key != Some(key) || !self.history_valid;
         let camera_moved = self.last_camera.is_some_and(|c| c != cam);
         self.image_key = Some(key);
         let mode = if reset {
@@ -936,6 +1142,9 @@ impl Renderer {
         if self.hold_valid {
             flags |= params::FLAG_HOLD_VALID;
         }
+        if cache_active {
+            flags |= params::FLAG_CACHE;
+        }
         let v4 = |v: glam::Vec3, w: f32| [v.x, v.y, v.z, w];
         let p = &self.packed;
         let fp = FrameParams {
@@ -967,6 +1176,15 @@ impl Renderer {
             sampling: [self.sobol_base & 0x7FFF_FFFF, settings.seed, 0, 0],
         };
         self.queue.write_buffer(&self.frame_ubo, 0, bytemuck::bytes_of(&fp));
+        if self.bake.is_some() {
+            // Baking: the GPU time goes to the bake, the image is kept as is.
+            self.bake_step(settings, frame_ms);
+            self.history_valid = false;
+            self.stats.mode = "bake";
+            self.stats.samples_per_frame = 0;
+            self.stats.done = false;
+            return Ok(self.stats);
+        }
 
         let want_stats = !done && !self.stats_pending && {
             self.frames_since_stats += 1;
@@ -1029,6 +1247,9 @@ impl Renderer {
                 pass.set_pipeline(&self.pipelines.trace);
                 pass.set_bind_group(0, &self.scene_bg, &[]);
                 pass.set_bind_group(1, &t.trace_bg, &[]);
+                if let Some(cache) = &self.cache {
+                    pass.set_bind_group(3, &cache.bg, &[]);
+                }
                 for s in 0..spp {
                     pass.set_bind_group(2, &self.pass_bg, &[slot(s)]);
                     pass.dispatch_workgroups_indirect(&self.args_buffer, 0);

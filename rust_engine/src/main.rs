@@ -34,6 +34,7 @@ OPTIONS:
     --hdr FILE          offline: also save the linear radiance (.hdr)
     --no-denoise        disable the A-Trous denoiser
     --no-temporal       disable temporal reprojection
+    --bake Q            offline: pre-compute the lighting first (fast, high, max)
     --exposure EV       exposure compensation
     --seed N            random seed
     --fly               start in fly mode instead of walking
@@ -62,6 +63,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut fly = false;
     let mut animate = false;
     let mut mobile = false;
+    let mut bake = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-h" | "--help" => {
@@ -92,6 +94,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--hdr" => hdr_out = Some(PathBuf::from(parse::<String>(&a, args.next())?)),
             "--no-denoise" => settings.denoiser = false,
             "--no-temporal" => settings.temporal = false,
+            "--bake" => {
+                let q: String = parse(&a, args.next())?;
+                bake = Some(luz::settings::BakeQuality::from_name(&q).ok_or_else(|| format!("unknown bake quality {q}"))?);
+            }
             "--exposure" => settings.exposure_ev = parse(&a, args.next())?,
             "--seed" => settings.seed = parse(&a, args.next())?,
             "--fly" => fly = true,
@@ -115,7 +121,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             settings.target_memory_bytes() as f64 / (1024.0 * 1024.0)
         );
         let options = OfflineOptions { time_limit, batch, verbose: true };
-        let result = headless::render(&scene_data, &settings, &options, None)?;
+        let mut renderer = None;
+        if let Some(q) = bake {
+            let mut r = headless::create_renderer()?;
+            match headless::bake(&mut r, &scene_data, &settings, q)? {
+                Some(t) => eprintln!("lighting pre-computed in {:.1}s", t.as_secs_f32()),
+                None => eprintln!("this GPU cannot use the lighting cache (fewer than 9 storage buffers per stage)"),
+            }
+            renderer = Some(r);
+        }
+        let result = headless::render(&scene_data, &settings, &options, renderer)?;
         headless::save_png(&result.renderer, &settings, &out)?;
         if let Some(hdr) = hdr_out {
             headless::save_hdr(&result.renderer, &hdr)?;

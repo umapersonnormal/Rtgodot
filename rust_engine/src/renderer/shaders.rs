@@ -9,6 +9,9 @@ const BSDF: &str = include_str!("../../shaders/bsdf.wgsl");
 const LIGHTS: &str = include_str!("../../shaders/lights.wgsl");
 const INTEGRATOR: &str = include_str!("../../shaders/integrator.wgsl");
 const ESTIMATE: &str = include_str!("../../shaders/estimate.wgsl");
+const CACHE: &str = include_str!("../../shaders/cache.wgsl");
+const CACHE_OFF: &str = include_str!("../../shaders/cache_off.wgsl");
+const BAKE: &str = include_str!("../../shaders/bake.wgsl");
 const TRACE: &str = include_str!("../../shaders/trace.wgsl");
 const GUIDE: &str = include_str!("../../shaders/guide.wgsl");
 const REPROJECT: &str = include_str!("../../shaders/reproject.wgsl");
@@ -17,10 +20,17 @@ const ARGS: &str = include_str!("../../shaders/args.wgsl");
 const DENOISE: &str = include_str!("../../shaders/denoise.wgsl");
 const DISPLAY: &str = include_str!("../../shaders/display.wgsl");
 
-/// Path tracing pass.
+/// Path tracing pass; `cache`: with the pre-computed lighting cache (needs a
+/// 9th storage buffer per shader stage).
 #[must_use]
-pub fn trace() -> String {
-    [MATH, FRAME, SCENE, BSDF, LIGHTS, INTEGRATOR, TRACE].concat()
+pub fn trace(cache: bool) -> String {
+    [MATH, FRAME, SCENE, BSDF, LIGHTS, if cache { CACHE } else { CACHE_OFF }, INTEGRATOR, TRACE].concat()
+}
+
+/// Pre-computed lighting bake pass.
+#[must_use]
+pub fn bake() -> String {
+    [MATH, FRAME, SCENE, BSDF, LIGHTS, CACHE, INTEGRATOR, BAKE].concat()
 }
 
 /// Denoiser guide pass.
@@ -65,7 +75,9 @@ mod tests {
     #[test]
     fn shaders_validate() {
         for (name, src) in [
-            ("trace", super::trace()),
+            ("trace", super::trace(true)),
+            ("trace without cache", super::trace(false)),
+            ("bake", super::bake()),
             ("guide", super::guide()),
             ("reproject", super::reproject()),
             ("adaptive", super::adaptive()),

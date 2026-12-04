@@ -43,7 +43,16 @@ dependência com licença *copyleft* obrigatória: onde aparece LGPL (`r-efi`) e
 é uma das opções de uma licença tripla `MIT OR Apache-2.0 OR LGPL`.
 
 Licenças encontradas: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, ISC,
-Unlicense, 0BSD, Unicode-3.0, Apache-2.0 WITH LLVM-exception. O arquivo
+Unlicense, 0BSD, Unicode-3.0, Apache-2.0 WITH LLVM-exception (e, só para as
+fontes do menu, OFL-1.1 e Ubuntu-font-1.0). O arquivo
+O menu usa [`egui`](https://github.com/emilk/egui) 0.38 (`egui`, `egui-wgpu`,
+`egui-winit`: MIT OR Apache-2.0). Ele embute as fontes do `epaint_default_fonts`:
+Ubuntu Light ([Ubuntu Font License 1.0](https://ubuntu.com/legal/font-licence)),
+Hack e Noto Emoji ([SIL OFL 1.1](https://openfontlicense.org)); as duas
+licenças permitem embutir e redistribuir as fontes num programa, e os textos
+delas vão junto no pacote do crate. Por isso `OFL-1.1` e `Ubuntu-font-1.0`
+também estão na lista abaixo.
+
 `deny.toml` permite exatamente esse conjunto, para verificação automática com
 [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny)
 (`cargo deny check licenses`).

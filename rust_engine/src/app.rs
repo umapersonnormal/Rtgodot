@@ -7,6 +7,7 @@
 //! * N: denoiser · T: temporal reuse · V: debug view · Tab: tonemapper
 //! * + / -: exposure · K: 4K internal resolution · F11: fullscreen
 //! * P: screenshot (PNG at the internal resolution) · H: HDR screenshot
+//! * F1 or the "Menu" button: menu (pre-computed lighting, image options)
 //!
 //! Touch controls: see [`crate::input::TouchControls`].
 
@@ -29,6 +30,7 @@ use crate::scene::Scene;
 use crate::scenes::SceneKind;
 use crate::settings::{RenderSettings, Tonemapper};
 use crate::sky::Sky;
+use crate::ui::{Menu, MenuAction, MenuModel};
 
 /// Configuration of the interactive application.
 #[derive(Clone, Debug)]
@@ -118,6 +120,8 @@ struct App {
     /// First frame after idling: its frame time is not a measurement.
     woke: bool,
     shots: u32,
+    menu: Option<Menu>,
+    fps: f32,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -166,6 +170,8 @@ pub fn run_with_event_loop(event_loop: EventLoop<()>, config: AppConfig) -> Resu
         title_timer: Instant::now(),
         fps_frames: 0,
         shots: 0,
+        menu: None,
+        fps: 0.0,
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -258,6 +264,9 @@ impl App {
             view_formats: vec![],
         };
         surface.configure(renderer.device(), &config);
+        if self.menu.is_none() {
+            self.menu = Some(Menu::new(window, renderer.device(), renderer.output_format(), self.config.mobile));
+        }
         self.gpu = Some(Gpu { surface, config });
         self.touch.resize(Vec2::new(size.width as f32, size.height as f32), window.scale_factor() as f32);
         self.update_resolution();
@@ -345,6 +354,11 @@ impl App {
                 self.four_k = !self.four_k;
                 self.update_resolution();
             }
+            KeyCode::F1 => {
+                if let Some(m) = &mut self.menu {
+                    m.toggle();
+                }
+            }
             KeyCode::KeyP => self.screenshot(false),
             KeyCode::KeyH => self.screenshot(true),
             KeyCode::F11 => {
@@ -403,15 +417,57 @@ impl App {
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut overlay: Overlay = self.touch.overlay();
         overlay.progress_bar = !stats.done;
-        self.idle = stats.done && !self.animations && !self.touch.active() && !self.desktop.intent().is_moving();
+        self.idle = stats.done
+            && !self.animations
+            && !self.touch.active()
+            && !self.desktop.intent().is_moving()
+            && !self.menu.as_ref().is_some_and(Menu::wants_repaint);
         let mut enc = renderer.device().create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("present") });
-        renderer.encode_display(&mut enc, &view, (gpu.config.width, gpu.config.height), &self.settings, &overlay);
+        let size = (gpu.config.width, gpu.config.height);
+        renderer.encode_display(&mut enc, &view, size, &self.settings, &overlay);
+        let mut new_scale = None;
+        if let (Some(menu), Some(window)) = (&mut self.menu, &self.window) {
+            let mut model = MenuModel {
+                settings: self.settings.clone(),
+                render_scale: self.config.render_scale,
+                animations: self.animations,
+                walk: self.controller.walk,
+                cache: renderer.cache_status(),
+                stats,
+                fps: self.fps,
+            };
+            let actions = menu.run(window, &mut model);
+            menu.paint(renderer.device(), renderer.queue(), &mut enc, &view, size);
+            self.settings = model.settings;
+            self.animations = model.animations;
+            self.controller.walk = model.walk;
+            self.touch.show_vertical_buttons = !model.walk;
+            if (model.render_scale - self.config.render_scale).abs() > 1e-4 {
+                new_scale = Some(model.render_scale);
+            }
+            for a in actions {
+                match a {
+                    MenuAction::Bake(q) => {
+                        // The cache describes a still scene.
+                        self.animations = false;
+                        renderer.start_bake(&self.scene, q);
+                    }
+                    MenuAction::CancelBake => renderer.cancel_bake(),
+                    MenuAction::Restart => renderer.reset(),
+                }
+            }
+        }
         renderer.queue().submit([enc.finish()]);
         renderer.queue().present(frame);
+        if let Some(scale) = new_scale {
+            self.config.render_scale = scale;
+            self.update_resolution();
+        }
 
         let elapsed = self.title_timer.elapsed().as_secs_f32();
         if elapsed >= 0.5 {
             let fps = self.fps_frames as f32 / elapsed;
+            self.fps = fps;
             self.fps_frames = 0;
             self.title_timer = Instant::now();
             let title = format!(
@@ -469,6 +525,11 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.wake();
+        }
+        if let (Some(menu), Some(window)) = (&mut self.menu, &self.window) {
+            if menu.on_event(window, &event) {
+                return; // the menu used it
+            }
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),

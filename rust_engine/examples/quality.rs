@@ -10,13 +10,17 @@
 //! It also compares the denoiser (plain vs. the default noise-faded, clamped
 //! one) at several sample counts.
 //!
-//! `cargo run --release --example quality -- [scene] [size] [ref_spp] [spp] [threshold]`
+//! With a 6th argument `cache` it measures the pre-computed lighting instead
+//! (bake once per quality, then the same sample counts with and without it).
+//!
+//! `cargo run --release --example quality -- [scene] [size] [ref_spp] [spp] [threshold] [cache]`
 
 use std::time::Instant;
 
 use luz::headless::{self, OfflineOptions};
+use luz::renderer::Renderer;
 use luz::scenes::SceneKind;
-use luz::settings::RenderSettings;
+use luz::settings::{BakeQuality, RenderSettings};
 
 struct Result {
     hdr: Vec<[f32; 3]>,
@@ -26,13 +30,18 @@ struct Result {
 }
 
 fn render(scene: &luz::scene::Scene, s: &RenderSettings) -> Result {
+    render_with(scene, s, None).0
+}
+
+fn render_with(scene: &luz::scene::Scene, s: &RenderSettings, renderer: Option<Renderer>) -> (Result, Renderer) {
     let t = Instant::now();
-    let out = headless::render(scene, s, &OfflineOptions { batch: 16, verbose: false, ..OfflineOptions::default() }, None).expect("render");
+    let out =
+        headless::render(scene, s, &OfflineOptions { batch: 16, verbose: false, ..OfflineOptions::default() }, renderer).expect("render");
     let seconds = t.elapsed().as_secs_f32();
     let (_, _, hdr) = out.renderer.read_hdr().expect("hdr");
     let counts = out.renderer.read_sample_counts().expect("counts");
     let ldr = out.renderer.capture(s).expect("capture").into_raw();
-    Result { hdr, ldr, mean_spp: counts.iter().sum::<f32>() / counts.len() as f32, seconds }
+    (Result { hdr, ldr, mean_spp: counts.iter().sum::<f32>() / counts.len() as f32, seconds }, out.renderer)
 }
 
 fn lum(c: [f32; 3]) -> f32 {
@@ -87,6 +96,11 @@ fn main() {
     println!("reference: {ref_spp} spp, {:.1}s", reference.seconds);
     println!("{:<34} {:>9} {:>8} {:>10} {:>10} {:>9}", "mode", "mean spp", "time s", "rel. RMSE", "p99 error", "PSNR dB");
 
+    if args.get(5).is_some_and(|a| a == "cache") {
+        cache_rows(&scene, &base, &reference);
+        return;
+    }
+
     // Denoiser: raw vs always-on vs noise-faded, at several sample counts.
     for n in [16, 64, 256, 1024] {
         let raw = RenderSettings { target_samples: n, noise_threshold: 0.0, denoiser: false, ..base.clone() };
@@ -116,4 +130,27 @@ fn main() {
     row("uniform, same total samples", &same, &reference);
     let dn = render(&scene, &RenderSettings { target_samples: spp, noise_threshold: threshold, ..base.clone() });
     row("adaptive + denoiser (default)", &dn, &reference);
+}
+
+/// Pre-computed lighting: same sample counts with and without the cache.
+fn cache_rows(scene: &luz::scene::Scene, base: &RenderSettings, reference: &Result) {
+    for n in [16, 64, 256, 1024] {
+        let raw = RenderSettings { target_samples: n, noise_threshold: 0.0, denoiser: false, ..base.clone() };
+        row(&format!("{n} spp raw"), &render(scene, &raw), reference);
+        row(&format!("{n} spp denoiser"), &render(scene, &RenderSettings { denoiser: true, ..raw.clone() }), reference);
+    }
+    for q in BakeQuality::ALL {
+        let mut renderer = headless::create_renderer().expect("renderer");
+        let t = headless::bake(&mut renderer, scene, base, q).expect("bake").expect("cache supported");
+        println!("bake {}: {:.1}s", q.label(), t.as_secs_f32());
+        let mut r = Some(renderer);
+        for n in [16, 64, 256, 1024] {
+            let raw = RenderSettings { target_samples: n, noise_threshold: 0.0, denoiser: false, ..base.clone() };
+            let (res, back) = render_with(scene, &raw, r.take());
+            row(&format!("{n} spp cache {}", q.label()), &res, reference);
+            let (res, back) = render_with(scene, &RenderSettings { denoiser: true, ..raw.clone() }, Some(back));
+            row(&format!("{n} spp cache {} + denoiser", q.label()), &res, reference);
+            r = Some(back);
+        }
+    }
 }

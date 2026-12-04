@@ -31,6 +31,7 @@ pub mod scene;
 pub mod scenes;
 pub mod settings;
 pub mod sky;
+pub mod ui;
 
 #[cfg(target_os = "android")]
 mod android;

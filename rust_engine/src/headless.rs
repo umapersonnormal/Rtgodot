@@ -60,6 +60,7 @@ pub fn render(
         Some(r) => r,
         None => create_renderer()?,
     };
+    renderer.reset(); // a reused renderer starts a fresh image (its lighting cache is kept)
     let mut s = settings.clone();
     s.target_fps = 0.0; // fixed batches
     s.samples_per_frame = options.batch.max(1);
@@ -93,6 +94,34 @@ pub fn render(
     stats = renderer.render_frame(scene, &s, 0.0)?;
     renderer.wait_stats();
     Ok(OfflineRender { renderer, stats, elapsed: start.elapsed() })
+}
+
+/// Pre-computes the lighting of the whole scene (see
+/// [`Renderer::start_bake`]) and waits for it. Returns the bake time, or
+/// `None` when the GPU does not support the cache.
+///
+/// # Errors
+/// Fails when the scene cannot be uploaded.
+pub fn bake(
+    renderer: &mut Renderer,
+    scene: &Scene,
+    settings: &RenderSettings,
+    quality: crate::settings::BakeQuality,
+) -> Result<Option<Duration>, RendererError> {
+    let start = Instant::now();
+    let mut s = settings.clone();
+    s.target_fps = 0.0;
+    // Upload the scene first, so that the bake does not see it as a change.
+    renderer.sync_scene(scene, s.env_resolution);
+    renderer.start_bake(scene, quality);
+    if !renderer.is_baking() {
+        return Ok(None);
+    }
+    while renderer.is_baking() {
+        renderer.render_frame(scene, &s, 0.0)?;
+        renderer.wait_idle();
+    }
+    Ok(Some(start.elapsed()))
 }
 
 /// Saves the tonemapped image (PNG, sRGB).

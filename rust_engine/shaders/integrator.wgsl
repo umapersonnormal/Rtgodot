@@ -21,7 +21,14 @@ fn add_contribution(radiance: ptr<function, vec3f>, c_in: vec3f, depth: u32) {
     *radiance += max(c, vec3f(0.0));
 }
 
-fn trace_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
+fn trace_path(ro: vec3f, rd: vec3f) -> vec3f {
+    return trace_path_ex(ro, rd, 0u, true, 0.0, (fp.frame.z & FLAG_CACHE) != 0u);
+}
+
+// depth0 / full_weight0 / prev_pdf0: state of a path continued from an
+// existing vertex (the bake); use_cache: stop at diffuse vertices and read
+// the pre-computed lighting (cache.wgsl).
+fn trace_path_ex(ro_in: vec3f, rd_in: vec3f, depth0: u32, full_weight0: bool, prev_pdf0: f32, use_cache: bool) -> vec3f {
     var ro = ro_in;
     var rd = rd_in;
     let use_nee = (fp.frame.z & FLAG_NEE) != 0u;
@@ -33,10 +40,10 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
     var beta = vec3f(1.0);
     var eta_scale = 1.0;
     // After camera and delta vertices emitters found by the path count fully.
-    var full_weight = true;
-    var prev_pdf = 0.0;
+    var full_weight = full_weight0;
+    var prev_pdf = prev_pdf0;
     var medium = -1; // material index of the absorbing medium we are in
-    var depth = 0u;
+    var depth = depth0;
 
     loop {
         let hit = trace_closest(ro, rd, RAY_TMAX);
@@ -91,6 +98,18 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f) -> vec3f {
 
         if (depth >= max_bounces) {
             break;
+        }
+
+        // ---- pre-computed lighting ----------------------------------------------------
+        // Only after a rough bounce (never seen directly or in a mirror) and
+        // farther than two cells (contact shadows and corners stay traced).
+        if (use_cache && !full_weight && prev_pdf <= CACHE_MAX_PDF && si.front && medium < 0 && hit.t > 2.0 * cache_cell_size()
+            && cache_material_ok(bsdf)) {
+            let cached = cache_lookup(si.p, si.ng);
+            if (cached.w > 0.0) {
+                add_contribution(&radiance, beta * bsdf_guide_albedo(bsdf) * cached.rgb, depth + 1u);
+                break;
+            }
         }
 
         // ---- shading frame --------------------------------------------------------

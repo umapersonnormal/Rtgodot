@@ -120,6 +120,9 @@ pub struct RenderSettings {
     pub depth_of_field: bool,
     /// Width of the baked environment map.
     pub env_resolution: u32,
+    /// Use the pre-computed lighting once it has been baked
+    /// ([`crate::renderer::Renderer::start_bake`]).
+    pub use_cache: bool,
 }
 
 impl Default for RenderSettings {
@@ -155,6 +158,7 @@ impl Default for RenderSettings {
             seed: 0,
             depth_of_field: false,
             env_resolution: 1024,
+            use_cache: true,
         }
     }
 }
@@ -229,5 +233,73 @@ mod tests {
             v = v.next();
         }
         assert_eq!(v, DebugView::Final);
+    }
+}
+
+/// Quality of the pre-computed lighting (bake).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BakeQuality {
+    /// About 150 000 cells, 16 M rays.
+    Fast,
+    /// About 400 000 cells, 64 M rays.
+    #[default]
+    High,
+    /// About 1 000 000 cells, 256 M rays.
+    Max,
+}
+
+impl BakeQuality {
+    /// All presets, fastest first.
+    pub const ALL: [Self; 3] = [Self::Fast, Self::High, Self::Max];
+
+    /// Rays shot by the bake.
+    #[must_use]
+    pub fn rays(self) -> u64 {
+        match self {
+            Self::Fast => 16 << 20,
+            Self::High => 64 << 20,
+            Self::Max => 256 << 20,
+        }
+    }
+
+    /// Target number of cells over the whole scene surface.
+    #[must_use]
+    pub fn cells(self) -> f32 {
+        match self {
+            Self::Fast => 150_000.0,
+            Self::High => 400_000.0,
+            Self::Max => 1_000_000.0,
+        }
+    }
+
+    /// Hash table entries (power of two, about 2.5 × the cells).
+    #[must_use]
+    pub fn entries(self) -> u32 {
+        match self {
+            Self::Fast => 1 << 19,
+            Self::High => 1 << 20,
+            Self::Max => 1 << 21,
+        }
+    }
+
+    /// Name shown in the menu (Portuguese).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "Rápida",
+            Self::High => "Alta",
+            Self::Max => "Máxima",
+        }
+    }
+
+    /// Parses `fast`, `high` or `max`.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "fast" => Some(Self::Fast),
+            "high" => Some(Self::High),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
     }
 }

@@ -11,5 +11,8 @@ allow = [
     "Unlicense",
     "0BSD",
     "Unicode-3.0",
+    # Fonts embedded by egui (epaint_default_fonts): free to embed and redistribute.
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
 ]
 confidence-threshold = 0.9

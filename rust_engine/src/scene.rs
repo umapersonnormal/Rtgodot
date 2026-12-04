@@ -262,6 +262,21 @@ impl Scene {
         b
     }
 
+    /// Total surface area of the visible instances (world units²).
+    #[must_use]
+    pub fn surface_area(&self) -> f32 {
+        let mut area = 0.0;
+        for inst in self.instances.iter().filter(|i| i.visible) {
+            let m = &self.meshes[inst.mesh.0];
+            for [a, b, c] in &m.indices {
+                let p = |i: u32| inst.transform.transform_point3(m.positions[i as usize]);
+                let (a, b, c) = (p(*a), p(*b), p(*c));
+                area += 0.5 * (b - a).cross(c - a).length();
+            }
+        }
+        area
+    }
+
     /// Total number of triangles of the visible instances.
     #[must_use]
     pub fn triangle_count(&self) -> usize {

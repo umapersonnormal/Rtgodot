@@ -13,6 +13,8 @@ pub const FLAG_DOF: u32 = 8;
 pub const FLAG_ENV_VISIBLE: u32 = 16;
 /// The hold history (reprojected image kept after the camera stopped) is valid.
 pub const FLAG_HOLD_VALID: u32 = 32;
+/// Read the pre-computed lighting cache.
+pub const FLAG_CACHE: u32 = 64;
 
 /// Per-frame parameters (256 bytes, std140 compatible: only vec4s).
 #[repr(C)]
@@ -50,6 +52,18 @@ pub struct FrameParams {
     pub counts: [u32; 4],
     /// Sobol index base, seed salt.
     pub sampling: [u32; 4],
+}
+
+/// Pre-computed lighting cache parameters (`CacheParams` in `cache.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct CacheParams {
+    /// Scene bounds minimum, w = cell size.
+    pub bmin: [f32; 4],
+    /// Scene bounds maximum.
+    pub bmax: [f32; 4],
+    /// Bake batch, seed, threads per batch, unused.
+    pub info: [u32; 4],
 }
 
 /// Display pass parameters (128 bytes).

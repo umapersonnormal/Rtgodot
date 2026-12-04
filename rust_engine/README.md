@@ -94,6 +94,7 @@ cargo run --release -- --render galeria_4k.png --scene gallery --4k --spp 1024 -
 | Tonemapper / exposição | Tab / + e − |
 | Alternar 4K interno | K |
 | Captura PNG / HDR | P / H |
+| Menu (iluminação pré-calculada, opções da imagem) | F1 ou o botão **Menu** no canto superior esquerdo |
 | Animações da cena | M |
 | Tela cheia | F11 |
 
@@ -103,6 +104,7 @@ cargo run --release -- --render galeria_4k.png --scene gallery --4k --spp 1024 -
   até a borda faz correr.
 * **Metade direita**: arrastar gira a câmera.
 * **Botões redondos** (canto inferior direito, modo voo): subir / descer.
+* **Botão Menu** (canto superior esquerdo): o mesmo menu do computador.
 * Vários dedos ao mesmo tempo (andar e olhar juntos). Os controles são
   desenhados pelo próprio *shader* de exibição, sem biblioteca de UI.
 
@@ -270,7 +272,70 @@ Efeito medido na galeria (PSNR bruto, sem *denoiser*, contra a referência de
 8192 spp): 27,56 → 30,09 dB com 16 spp, 30,40 → 32,80 com 64, 32,70 → 34,02
 com 256 e 33,60 → 34,02 com 1024 — melhor em todos os níveis, sem custo extra.
 
-### 4. Outras (exatas, não mudam o valor esperado)
+### 4. Iluminação pré-calculada (opção do menu)
+
+No menu (botão **Menu** ou F1) há a opção **Pré-calcular iluminação**. Ao
+clicar, o motor calcula antes a luz de **todas as superfícies da cena, vistas
+pela câmera ou não**: raios saem de pontos aleatórios de todo o volume da
+cena, em direções aleatórias, e em cada superfície difusa atingida um caminho
+completo (com raio de sombra e MIS, como no path tracer) estima a luz que
+chega ali. O resultado fica numa tabela *hash* no espaço do mundo (células de
+~1 cm na Cornell, ~35 cm na galeria; 10 a 40 MB). Depois disso, quando um
+caminho chega a uma superfície difusa **depois do primeiro rebote**, ele usa o
+valor da tabela em vez de continuar rebatendo.
+
+![Menu com a iluminação pré-calculada pronta](docs/menu_precomputed_lighting.png)
+
+Continua exato, pixel a pixel: o primeiro ponto visto (texturas, xadrez,
+sombras diretas nítidas), espelhos e vidro (a tabela nunca é vista
+diretamente nem por reflexo) e reflexos polidos. A tabela só é lida depois de
+um rebote áspero e a mais de duas células de distância, para que cantos e
+sombras de contato continuem traçados. É uma aproximação (a luz é a média da
+célula), mas o teste `precomputed_lighting_matches_closed_box` confere o caso
+analítico (erro de 0,008 %) e as medições abaixo não mostram perda.
+
+Medições (PSNR contra a referência, sem *denoiser*, GPU por software):
+
+| Cornell 128×128 | sem pré-cálculo | com pré-cálculo (Alta, 46 s uma vez) |
+|---|---:|---:|
+| 16 spp | 31,78 dB · 0,7 s | **35,40 dB** · 0,1 s |
+| 64 spp | 38,29 dB · 1,2 s | **43,08 dB** · 0,3 s |
+| 256 spp | 44,81 dB · 3,7 s | **50,64 dB** · 1,6 s |
+| 1024 spp | 50,20 dB · 11,3 s | **54,83 dB** · 6,0 s |
+
+| Galeria 160×160 | sem pré-cálculo | com pré-cálculo (Alta, 35 s uma vez) |
+|---|---:|---:|
+| 16 spp | 30,09 dB · 1,3 s | **30,67 dB** · 0,5 s |
+| 64 spp | 32,80 dB · 2,1 s | **33,37 dB** · 1,7 s |
+| 256 spp | 34,02 dB · 7,3 s | **34,23 dB** · 6,5 s |
+| 1024 spp | 34,02 dB · 28,1 s | **34,33 dB** · 27,2 s |
+
+Leitura honesta:
+
+* Na Cornell (luz quase toda indireta) 256 amostras com pré-cálculo já são
+  melhores que 1024 sem (50,6 × 50,2 dB) em 1,6 s em vez de 11,3 s: cerca de
+  **7× mais rápido** para a mesma qualidade, sem contar o pré-cálculo, que é
+  feito uma vez só.
+* Na galeria (luz quase toda direta, do sol e do céu) o ganho é pequeno
+  (+0,2 a +0,6 dB, até 20 % menos tempo): o ruído que sobra vem da luz direta,
+  que continua calculada por pixel.
+* As três qualidades (Rápida, Alta, Máxima) deram quase o mesmo resultado
+  nessas cenas; "Rápida" já basta para elas.
+* Com o pré-cálculo, o *denoiser* a partir de 256 amostras **piora** um pouco
+  a Cornell (−0,3 a −0,4 dB); para a melhor imagem parada, desligue o
+  redutor de ruído no menu.
+* A tabela vale para a cena como estava: se algo se mexe (animações, objetos)
+  ela deixa de ser usada até ser calculada de novo (o menu avisa). As
+  animações são pausadas ao pré-calcular.
+* Precisa de 9 *storage buffers* por shader. As GPUs de PC têm; não pude
+  conferir a de cada celular (o mínimo garantido é 8). Numa GPU sem esse
+  limite a opção aparece como não suportada e o resto funciona igual.
+
+Números completos em [`docs/quality_measurements.txt`](docs/quality_measurements.txt)
+(`cargo run --release --example quality -- cornell 128 16384 1024 0 cache`).
+Na linha de comando: `--bake fast|high|max` antes de `--render`.
+
+### 5. Outras (exatas, não mudam o valor esperado)
 
 * **Sobol com embaralhamento de Owen** nas primeiras 12 dimensões: menos ruído
   pelo mesmo número de amostras (estratificação), estimador continua não

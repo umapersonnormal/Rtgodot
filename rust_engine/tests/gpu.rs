@@ -222,3 +222,44 @@ fn light_selection_is_unbiased_with_mixed_lights() {
     }
     assert_close(all, sum, 0.01);
 }
+
+#[test]
+fn precomputed_lighting_matches_closed_box() {
+    // Same closed emissive box as above, but with inward facing walls so that
+    // the pre-computed lighting cache is filled and read: E / π = 2 everywhere,
+    // so the cached path must give exactly Le / (1 - a) = 2 as well.
+    let mut scene = Scene::new();
+    let m = Material { base_color: Vec3::splat(0.5), emission: Vec3::ONE, two_sided_emission: true, ..Material::diffuse(Vec3::splat(0.5)) };
+    let h = 2.0;
+    for axis in 0..3 {
+        for sign in [-1.0_f32, 1.0] {
+            let mut n = Vec3::ZERO;
+            n[axis] = -sign; // inward
+            let mut u = Vec3::ZERO;
+            u[(axis + 1) % 3] = h;
+            let mut v = Vec3::ZERO;
+            v[(axis + 2) % 3] = h;
+            scene.add_object(Mesh::quad(-n * h, u, v, n), m, Affine3A::IDENTITY).unwrap();
+        }
+    }
+    scene.set_sky(Sky { source: SkySource::Black, intensity: 0.0, visible: true });
+    scene.camera = Camera { position: Vec3::new(0.3, -0.2, 0.5), yaw: 0.4, pitch: 0.2, fov_y_deg: 60.0, ..Camera::default() };
+    let s = settings(48, 512);
+    let Some(mut r) = renderer() else { return };
+    let Some(t) = headless::bake(&mut r, &scene, &s, luz::settings::BakeQuality::Fast).unwrap() else {
+        eprintln!("skipping: no lighting cache on this GPU");
+        return;
+    };
+    eprintln!("baked in {t:?}");
+    assert!(matches!(r.cache_status(), luz::renderer::CacheStatus::Ready { .. }));
+    let out = headless::render(&scene, &s, &OfflineOptions { batch: 16, verbose: false, ..OfflineOptions::default() }, Some(r)).unwrap();
+    let (w, hgt, px) = out.renderer.read_hdr().unwrap();
+    let n = 24;
+    let mut sum = Vec3::ZERO;
+    for y in (hgt - n) / 2..u32::midpoint(hgt, n) {
+        for x in (w - n) / 2..u32::midpoint(w, n) {
+            sum += Vec3::from(px[(y * w + x) as usize]);
+        }
+    }
+    assert_close(sum / (n * n) as f32, Vec3::splat(2.0), 0.005);
+}
