@@ -21,11 +21,13 @@ pub enum SceneKind {
     CornellBox,
     /// Material test: rows of spheres (roughness × material type).
     Materials,
+    /// Night beach front with an animated ocean (`src/beach.rs`).
+    NightBeach,
 }
 
 impl SceneKind {
     /// Every scene.
-    pub const ALL: [Self; 3] = [Self::Gallery, Self::CornellBox, Self::Materials];
+    pub const ALL: [Self; 4] = [Self::NightBeach, Self::Gallery, Self::CornellBox, Self::Materials];
 
     /// Name used on the command line.
     #[must_use]
@@ -34,6 +36,7 @@ impl SceneKind {
             Self::Gallery => "gallery",
             Self::CornellBox => "cornell",
             Self::Materials => "materials",
+            Self::NightBeach => "beach",
         }
     }
 
@@ -46,7 +49,17 @@ impl SceneKind {
     /// True when the scene is meant to be explored on foot (walk mode by default).
     #[must_use]
     pub fn walkable(self) -> bool {
-        matches!(self, Self::Gallery)
+        matches!(self, Self::Gallery | Self::NightBeach)
+    }
+
+    /// Adjusts render settings to the scene (e.g. lens glare at night).
+    pub fn tune(self, settings: &mut crate::settings::RenderSettings) {
+        if self == Self::NightBeach {
+            settings.bloom = 0.1;
+            settings.many_lights = true;
+            settings.exposure_ev = -1.0;
+            settings.max_bounces = settings.max_bounces.min(6);
+        }
     }
 
     /// Builds the scene.
@@ -58,6 +71,7 @@ impl SceneKind {
             Self::Gallery => gallery(),
             Self::CornellBox => cornell_box(),
             Self::Materials => materials(),
+            Self::NightBeach => crate::beach::night_beach(),
         }
     }
 }

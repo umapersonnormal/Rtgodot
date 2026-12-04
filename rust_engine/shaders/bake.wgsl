@@ -34,7 +34,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
     let mat = materials[si.material];
-    let bsdf = make_bsdf(mat, si.uv);
+    let bsdf = make_bsdf(shade_material(si, mat), si.uv);
     if (!cache_material_ok(bsdf)) {
         return;
     }
@@ -53,7 +53,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         if (ls.ok && ls.pdf > 0.0 && max3(ls.li) > 0.0 && cos_l > 0.0) {
             let tmax = select(ls.dist * (1.0 - 1e-4), RAY_TMAX, ls.dist >= RAY_TMAX);
             if (!trace_occluded(offset_ray(si.p, n), ls.wi, tmax)) {
-                let w = select(power_heuristic(ls.pdf, cos_l * INV_PI), 1.0, ls.is_delta || !use_mis);
+                let w = select(power_heuristic(ls.pdf, cos_l * INV_PI), 1.0, ls.is_delta || !use_mis || (fp.frame.z & FLAG_RIS) != 0u);
                 e += ls.li * (cos_l * INV_PI * w / ls.pdf);
             }
         }

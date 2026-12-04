@@ -14,6 +14,7 @@ struct DisplayParams {
     buttons: vec4f,  // xy = "up" button centre, zw = "down" button centre
     button_r: vec4f, // x = radius, y = up pressed, z = down pressed, w = buttons visible
     denoise_fade: vec4f, // x = display noise (8-bit levels) with no filtering, y = with full filtering, z = min samples, w = clamp (standard errors)
+    bloom: vec4f,        // x = glare strength (0 = off), y = block size of the bloom image
 }
 
 @group(0) @binding(0) var<uniform> dp: DisplayParams;
@@ -23,6 +24,7 @@ struct DisplayParams {
 @group(0) @binding(4) var nd_tex: texture_2d<f32>;
 @group(0) @binding(5) var albedo_tex: texture_2d<f32>;
 @group(0) @binding(6) var mask_tex: texture_2d<f32>;
+@group(0) @binding(7) var bloom_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -124,10 +126,30 @@ fn disk(p: vec2f, c: vec2f, r: f32) -> f32 {
     return 1.0 - smoothstep(r - 1.5, r, length(p - c));
 }
 
+// Lens glare at internal pixel q (bilinear in the down-sampled image).
+fn bloom_at(q: vec2i) -> vec3f {
+    let size = vec2i(textureDimensions(bloom_tex));
+    let f = (vec2f(q) + 0.5) / dp.bloom.y - 0.5;
+    let b = vec2i(floor(f));
+    let w = f - floor(f);
+    let l = size - 1;
+    let c00 = textureLoad(bloom_tex, clamp(b, vec2i(0), l), 0).rgb;
+    let c10 = textureLoad(bloom_tex, clamp(b + vec2i(1, 0), vec2i(0), l), 0).rgb;
+    let c01 = textureLoad(bloom_tex, clamp(b + vec2i(0, 1), vec2i(0), l), 0).rgb;
+    let c11 = textureLoad(bloom_tex, clamp(b + vec2i(1, 1), vec2i(0), l), 0).rgb;
+    return mix(mix(c00, c10, w.x), mix(c01, c11, w.x), w.y);
+}
+
 // Display colour of one internal pixel (tonemapped unless a debug view).
 fn shaded(q: vec2i) -> vec3f {
-    let pc = pixel_color(q);
-    return select(tonemap(pc), pc, u32(dp.tone.z) != 0u);
+    var pc = pixel_color(q);
+    if (u32(dp.tone.z) != 0u) {
+        return pc;
+    }
+    if (dp.bloom.x > 0.0) {
+        pc = mix(pc, bloom_at(q), dp.bloom.x);
+    }
+    return tonemap(pc);
 }
 
 @fragment

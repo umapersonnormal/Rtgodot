@@ -319,6 +319,11 @@ fn emitter_mis_weight(full_weight: bool, bsdf_pdf: f32, light_pdf: f32) -> f32 {
     if (full_weight || !use_nee || light_pdf <= 0.0) {
         return 1.0;
     }
+    // With resampled light selection (many lights) every light is reached by
+    // NEE only: its pdf is not known in closed form, so no MIS.
+    if ((fp.frame.z & FLAG_RIS) != 0u) {
+        return 0.0;
+    }
     return select(0.0, power_heuristic(bsdf_pdf, light_pdf), use_mis);
 }
 

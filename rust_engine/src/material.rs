@@ -18,6 +18,21 @@ pub struct Checker {
     pub scale: f32,
 }
 
+/// Procedural building facade: a grid of windows on vertical faces, some lit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Facade {
+    /// Radiance of a lit window (each window varies around it).
+    pub window_light: Vec3,
+    /// Window column width (m).
+    pub column: f32,
+    /// Floor height (m).
+    pub floor: f32,
+    /// Fraction of lit windows.
+    pub lit_fraction: f32,
+    /// 0: punched windows, 1: continuous balcony bands, 2: tall glass strips.
+    pub style: u32,
+}
+
 /// Surface description used by the path tracer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Material {
@@ -45,6 +60,10 @@ pub struct Material {
     pub absorption: Vec3,
     /// Optional procedural checkerboard.
     pub checker: Option<Checker>,
+    /// Procedural windows (emission only seen by BSDF sampling, never by NEE).
+    pub facade: Option<Facade>,
+    /// Darker and glossier below this height (wet sand).
+    pub wet_below: Option<f32>,
 }
 
 impl Default for Material {
@@ -62,6 +81,8 @@ impl Default for Material {
             two_sided_emission: false,
             absorption: Vec3::ZERO,
             checker: None,
+            facade: None,
+            wet_below: None,
         }
     }
 }
@@ -144,14 +165,31 @@ impl Material {
             }
             None => (Vec3::ZERO, 0.0),
         };
+        // Facade and wet sand reuse fields unused by those materials.
+        let mut coat_w = 0.0;
+        let mut translucency_w = 0.0;
+        let mut absorption_w = 0.0;
+        let (mut checker_color, mut checker_scale) = (checker_color, checker_scale);
+        if let Some(f) = self.facade {
+            flags |= MAT_FLAG_FACADE;
+            checker_color = f.window_light;
+            checker_scale = f.column;
+            coat_w = f.floor;
+            translucency_w = f.lit_fraction;
+            absorption_w = f.style as f32;
+        }
+        if let Some(h) = self.wet_below {
+            flags |= MAT_FLAG_WET;
+            coat_w = h;
+        }
         let emission_lum = luminance(self.emission);
         GpuMaterial {
             base_color: [self.base_color.x, self.base_color.y, self.base_color.z, emission_lum],
             emission: [self.emission.x, self.emission.y, self.emission.z, 0.0],
             pbr: [self.metallic, self.roughness, self.ior, self.transmission],
-            coat: [self.clearcoat, self.clearcoat_roughness, checker_scale, 0.0],
-            absorption: [self.absorption.x, self.absorption.y, self.absorption.z, 0.0],
-            translucency: [self.translucency.x, self.translucency.y, self.translucency.z, 0.0],
+            coat: [self.clearcoat, self.clearcoat_roughness, checker_scale, coat_w],
+            absorption: [self.absorption.x, self.absorption.y, self.absorption.z, absorption_w],
+            translucency: [self.translucency.x, self.translucency.y, self.translucency.z, translucency_w],
             checker: [checker_color.x, checker_color.y, checker_color.z, f32::from_bits(flags)],
         }
     }
@@ -163,6 +201,10 @@ pub const MAT_FLAG_TWO_SIDED_EMISSION: u32 = 1;
 pub const MAT_FLAG_HAS_MEDIUM: u32 = 2;
 /// Procedural checkerboard enabled.
 pub const MAT_FLAG_CHECKER: u32 = 4;
+/// Procedural building facade ([`Facade`]).
+pub const MAT_FLAG_FACADE: u32 = 8;
+/// Wet below a height ([`Material::wet_below`]).
+pub const MAT_FLAG_WET: u32 = 16;
 
 /// Rec. 709 luminance.
 #[must_use]

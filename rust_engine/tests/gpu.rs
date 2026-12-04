@@ -263,3 +263,30 @@ fn precomputed_lighting_matches_closed_box() {
     }
     assert_close(sum / (n * n) as f32, Vec3::splat(2.0), 0.005);
 }
+
+#[test]
+fn calm_ocean_is_traced_at_sea_level() {
+    // A calm analytic ocean (no waves, no foam) with a Lambertian albedo of
+    // 0.5 under a uniform white sky: an infinite plane, so L = 0.5 exactly.
+    // Checks the ray march, the surface normal and its shading.
+    let mut scene = Scene::new();
+    let water = scene.add_material(Material::diffuse(Vec3::splat(0.5)));
+    scene.set_ocean(Some(luz::ocean::Ocean {
+        level: 0.0,
+        material: water,
+        shore_z: -1.0e5,
+        shore_slope_x: 0.0,
+        shore_curve: 0.0,
+        beach_slope: 0.05,
+        swell_height: 0.0,
+        swell_length: 30.0,
+        chop_height: 0.0,
+        wind_direction: 0.0,
+        foam: 0.0,
+        time: 0.0,
+    }));
+    scene.set_sky(Sky { source: SkySource::Uniform(Vec3::ONE), intensity: 1.0, visible: true });
+    scene.camera = Camera { position: Vec3::new(0.0, 3.0, 0.0), pitch: -0.6, fov_y_deg: 20.0, ..Camera::default() };
+    let Some(c) = centre_mean(&scene, &settings(32, 256), 12) else { return };
+    assert_close(c, Vec3::splat(0.5), 0.005);
+}

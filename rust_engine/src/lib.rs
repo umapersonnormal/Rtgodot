@@ -18,6 +18,7 @@
 //! - [`headless`]: offline rendering to PNG (e.g. 4K stills) without a window.
 
 pub mod app;
+pub mod beach;
 pub mod bvh;
 pub mod camera;
 pub mod gpu_scene;
@@ -26,6 +27,7 @@ pub mod input;
 pub mod light;
 pub mod material;
 pub mod mesh;
+pub mod ocean;
 pub mod renderer;
 pub mod scene;
 pub mod scenes;

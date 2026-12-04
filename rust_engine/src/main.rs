@@ -17,7 +17,7 @@ USAGE:
     luz --render out.png [OPTIONS]     render offline (no window) and save a PNG
 
 OPTIONS:
-    --scene NAME        gallery (default), cornell, materials
+    --scene NAME        beach (default), gallery, cornell, materials
     --hdri FILE         equirectangular .hdr / .png environment
     --4k                internal resolution 3840x2160 (UHD)
     --8k                internal resolution 7680x4320
@@ -52,7 +52,7 @@ fn parse<T: std::str::FromStr>(name: &str, v: Option<String>) -> Result<T, Strin
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut settings = RenderSettings::default();
-    let mut scene = SceneKind::Gallery;
+    let mut scene = SceneKind::NightBeach;
     let mut hdri = None;
     let mut fixed: Option<(u32, u32)> = None;
     let mut scale = 1.0_f32;
@@ -112,6 +112,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         settings.width = w;
         settings.height = h;
         let scene_data = app::build_scene(scene, hdri.as_deref())?;
+        scene.tune(&mut settings);
         eprintln!(
             "rendering '{}' at {w}x{h}: {} triangles, up to {} spp, noise threshold {} ({:.0} MiB of render targets)",
             scene.name(),

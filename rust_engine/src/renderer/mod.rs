@@ -28,7 +28,7 @@ use crate::camera::CameraFrame;
 use crate::gpu_scene::{Changes, PackedScene};
 use crate::scene::Scene;
 use crate::settings::{BakeQuality, RenderSettings, Tonemapper};
-use params::{CacheParams, DisplayParams, FrameParams, PassParams};
+use params::{BloomParams, CacheParams, DisplayParams, FrameParams, PassParams};
 
 /// Errors of the renderer.
 #[derive(Debug)]
@@ -169,6 +169,8 @@ struct Targets {
     args_bg: wgpu::BindGroup,
     denoise_bg: [wgpu::BindGroup; 2], // [0]: src dn1 -> dst dn0, [1]: src dn0 -> dst dn1
     display_bg: [wgpu::BindGroup; 2], // shows dn0 / dn1
+    bloom_bg: [wgpu::BindGroup; 3],   // down-sample, blur x, blur y
+    bloom_size: (u32, u32),
 }
 
 struct Pipelines {
@@ -181,6 +183,7 @@ struct Pipelines {
     display: wgpu::RenderPipeline,
     /// Pre-computed lighting bake (only when the cache is supported).
     bake: Option<wgpu::ComputePipeline>,
+    bloom: wgpu::ComputePipeline,
 }
 
 struct Layouts {
@@ -195,6 +198,7 @@ struct Layouts {
     pass: wgpu::BindGroupLayout,
     display: wgpu::BindGroupLayout,
     cache: wgpu::BindGroupLayout,
+    bloom: wgpu::BindGroupLayout,
 }
 
 /// The path tracer.
@@ -208,6 +212,8 @@ pub struct Renderer {
     frame_ubo: wgpu::Buffer,
     display_ubo: wgpu::Buffer,
     sobol_ubo: wgpu::Buffer,
+    ocean_ubo: wgpu::Buffer,
+    bloom_ubos: [wgpu::Buffer; 3],
     _pass_ubo: wgpu::Buffer,
     pass_bg: wgpu::BindGroup,
     stats_buffer: wgpu::Buffer,
@@ -223,7 +229,7 @@ pub struct Renderer {
     // accumulation state
     last_camera: Option<CameraFrame>,
     prev_camera: Option<CameraFrame>,
-    image_key: Option<[u32; 13]>,
+    image_key: Option<[u32; 14]>,
     was_moving: bool,
     history_valid: bool,
     hold_valid: bool,
@@ -334,6 +340,13 @@ fn storage_texture_entry(
 const D2: wgpu::TextureViewDimension = wgpu::TextureViewDimension::D2;
 const D2A: wgpu::TextureViewDimension = wgpu::TextureViewDimension::D2Array;
 const HISTORY_LAYERS: u32 = 5;
+/// History length (frames) while only the ocean moves.
+const ANIMATED_HISTORY: f32 = 8.0;
+/// Block size of the lens glare image: the glare keeps the same size
+/// relative to the image at any resolution (about 1 % of the width).
+fn bloom_factor(width: u32) -> u32 {
+    (width / 200).clamp(2, 32)
+}
 
 impl Renderer {
     /// Creates a GPU device suitable for the path tracer.
@@ -383,6 +396,7 @@ impl Renderer {
         let mut scene_entries = vec![uniform_entry(0, cs, false)];
         scene_entries.extend((1..=SCENE_BUFFERS as u32).map(storage_entry));
         scene_entries.push(uniform_entry(9, cs, false));
+        scene_entries.push(uniform_entry(10, cs, false));
         let bgl = |label: &str, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
@@ -434,6 +448,17 @@ impl Renderer {
                     texture_entry(4, fs, D2),
                     texture_entry(5, fs, D2),
                     texture_entry(6, fs, D2),
+                    texture_entry(7, fs, D2),
+                ],
+            ),
+            bloom: bgl(
+                "bloom",
+                &[
+                    uniform_entry(0, cs, false),
+                    texture_entry(1, cs, D2A),
+                    texture_entry(2, cs, D2A),
+                    texture_entry(3, cs, D2),
+                    storage_texture_entry(4, wo, f16, D2),
                 ],
             ),
             cache: bgl("cache", &[rw_storage_entry(0, false), uniform_entry(1, cs, false)]),
@@ -461,6 +486,21 @@ impl Renderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&sobol_ubo, 0, bytemuck::cast_slice(&sobol::SOBOL_DIRECTIONS));
+        let bloom_ubos: [wgpu::Buffer; 3] = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bloom params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        // Ocean parameters (all zero = no ocean).
+        let ocean_ubo = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ocean"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let pass_ubo = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pass params"),
             size: PASS_SLOT * u64::from(PASS_SLOTS),
@@ -525,7 +565,7 @@ impl Renderer {
                 GrowBuffer { buffer, capacity: 256 }
             })
             .collect();
-        let scene_bg = Self::create_scene_bind_group(&device, &layouts.scene, &frame_ubo, &sobol_ubo, &scene_buffers);
+        let scene_bg = Self::create_scene_bind_group(&device, &layouts.scene, &frame_ubo, &sobol_ubo, &ocean_ubo, &scene_buffers);
         let max_texture_dimension = device.limits().max_texture_dimension_2d;
         // An empty one-entry table until the first bake (every lookup misses).
         let cache = cache_supported.then(|| Self::create_cache(&device, &layouts.cache, 1, CacheParams::default()));
@@ -538,6 +578,8 @@ impl Renderer {
             frame_ubo,
             display_ubo,
             sobol_ubo,
+            ocean_ubo,
+            bloom_ubos,
             _pass_ubo: pass_ubo,
             pass_bg,
             stats_buffer,
@@ -761,6 +803,7 @@ impl Renderer {
                 compute("trace", shaders::trace(false), &l.scene, &l.trace)
             },
             bake: cache.then(|| compute_with("bake", shaders::bake(), &[Some(&l.scene), None, None, Some(&l.cache)])),
+            bloom: compute_with("bloom", shaders::bloom(), &[Some(&l.bloom)]),
             guide: compute("guide", shaders::guide(), &l.scene, &l.guide),
             reproject: compute("reproject", shaders::reproject(), &l.frame, &l.reproject),
             adaptive: compute("adaptive", shaders::adaptive(), &l.frame, &l.adaptive),
@@ -775,6 +818,7 @@ impl Renderer {
         layout: &wgpu::BindGroupLayout,
         frame: &wgpu::Buffer,
         sobol: &wgpu::Buffer,
+        ocean: &wgpu::Buffer,
         buffers: &[GrowBuffer],
     ) -> wgpu::BindGroup {
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() }];
@@ -782,6 +826,7 @@ impl Renderer {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: b.buffer.as_entire_binding() });
         }
         entries.push(wgpu::BindGroupEntry { binding: 9, resource: sobol.as_entire_binding() });
+        entries.push(wgpu::BindGroupEntry { binding: 10, resource: ocean.as_entire_binding() });
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("scene"), layout, entries: &entries })
     }
 
@@ -889,9 +934,19 @@ impl Renderer {
         if ch.environment {
             recreated |= self.upload(7, bytemuck::cast_slice(self.packed.env_data().to_vec().as_slice()));
         }
+        if ch.ocean {
+            let params = scene.ocean().map_or([[0.0_f32; 4]; 4], crate::ocean::Ocean::to_gpu);
+            self.queue.write_buffer(&self.ocean_ubo, 0, bytemuck::cast_slice(&params));
+        }
         if recreated {
-            self.scene_bg =
-                Self::create_scene_bind_group(&self.device, &self.layouts.scene, &self.frame_ubo, &self.sobol_ubo, &self.scene_buffers);
+            self.scene_bg = Self::create_scene_bind_group(
+                &self.device,
+                &self.layouts.scene,
+                &self.frame_ubo,
+                &self.sobol_ubo,
+                &self.ocean_ubo,
+                &self.scene_buffers,
+            );
         }
         ch
     }
@@ -936,6 +991,12 @@ impl Renderer {
         // Active pixel list (+ one row holding its length).
         let list = self.make_texture("active list", width, height + 1, 1, wgpu::TextureFormat::R32Uint, true);
         let dn = [self.make_texture("dn0", width, height, 1, f16, true), self.make_texture("dn1", width, height, 1, f16, true)];
+        let bloom_factor = bloom_factor(width);
+        let bloom_size = (width.div_ceil(bloom_factor), height.div_ceil(bloom_factor));
+        let bloom = [
+            self.make_texture("bloom a", bloom_size.0, bloom_size.1, 1, f16, true),
+            self.make_texture("bloom b", bloom_size.0, bloom_size.1, 1, f16, true),
+        ];
         let array_view = |t: &wgpu::Texture| {
             t.create_view(&wgpu::TextureViewDescriptor { dimension: Some(D2A), ..wgpu::TextureViewDescriptor::default() })
         };
@@ -948,6 +1009,7 @@ impl Renderer {
         let mask_v = view(&mask);
         let list_v = view(&list);
         let dn_v = [view(&dn[0]), view(&dn[1])];
+        let bloom_v = [view(&bloom[0]), view(&bloom[1])];
         let tv = wgpu::BindingResource::TextureView;
         let bg = |label: &str, layout: &wgpu::BindGroupLayout, res: Vec<wgpu::BindingResource>| {
             let entries: Vec<wgpu::BindGroupEntry> =
@@ -980,6 +1042,7 @@ impl Renderer {
                         tv(&nd_v),
                         tv(&albedo_v),
                         tv(&mask_v),
+                        tv(&bloom_v[0]),
                     ],
                 ),
                 bg(
@@ -993,9 +1056,28 @@ impl Renderer {
                         tv(&nd_v),
                         tv(&albedo_v),
                         tv(&mask_v),
+                        tv(&bloom_v[0]),
                     ],
                 ),
             ],
+            bloom_bg: [
+                bg(
+                    "bloom down",
+                    &l.bloom,
+                    vec![self.bloom_ubos[0].as_entire_binding(), tv(&history_v), tv(&hold_v), tv(&bloom_v[1]), tv(&bloom_v[0])],
+                ),
+                bg(
+                    "bloom x",
+                    &l.bloom,
+                    vec![self.bloom_ubos[1].as_entire_binding(), tv(&history_v), tv(&hold_v), tv(&bloom_v[0]), tv(&bloom_v[1])],
+                ),
+                bg(
+                    "bloom y",
+                    &l.bloom,
+                    vec![self.bloom_ubos[2].as_entire_binding(), tv(&history_v), tv(&hold_v), tv(&bloom_v[1]), tv(&bloom_v[0])],
+                ),
+            ],
+            bloom_size,
             history,
             hold,
             nd,
@@ -1061,8 +1143,11 @@ impl Renderer {
         let key = settings.image_key();
         let aspect = settings.width as f32 / settings.height as f32;
         let cam = scene.camera.frame(aspect);
-        let reset = changes.any() || resized || cache_switched || self.image_key != Some(key) || !self.history_valid;
-        let camera_moved = self.last_camera.is_some_and(|c| c != cam);
+        // Only the ocean moved: keep the image and reproject it like a camera
+        // move (a short history follows the waves without ghosting).
+        let ocean_moved = changes.ocean && !Changes { ocean: false, ..changes }.any();
+        let reset = (changes.any() && !ocean_moved) || resized || cache_switched || self.image_key != Some(key) || !self.history_valid;
+        let camera_moved = self.last_camera.is_some_and(|c| c != cam) || ocean_moved;
         self.image_key = Some(key);
         let mode = if reset {
             Mode::Clear
@@ -1145,6 +1230,9 @@ impl Renderer {
         if cache_active {
             flags |= params::FLAG_CACHE;
         }
+        if settings.many_lights {
+            flags |= params::FLAG_RIS;
+        }
         let v4 = |v: glam::Vec3, w: f32| [v.x, v.y, v.z, w];
         let p = &self.packed;
         let fp = FrameParams {
@@ -1163,7 +1251,7 @@ impl Renderer {
                 settings.denoiser_sigma_luminance,
                 settings.denoiser_sigma_normal,
                 settings.denoiser_sigma_depth,
-                settings.temporal_max_history,
+                if ocean_moved { settings.temporal_max_history.min(ANIMATED_HISTORY) } else { settings.temporal_max_history },
             ],
             adaptive: [settings.noise_threshold, settings.adaptive_min_samples as f32, 0.0, 0.0],
             frame: [
@@ -1361,8 +1449,21 @@ impl Renderer {
                 settings.adaptive_min_samples.min(16) as f32,
                 settings.denoiser_clamp_sigmas.max(0.0),
             ],
+            bloom: [settings.bloom.clamp(0.0, 1.0), bloom_factor(t.width) as f32, 0.0, 0.0],
         };
         self.queue.write_buffer(&self.display_ubo, 0, bytemuck::bytes_of(&dp));
+        if settings.bloom > 0.0 {
+            for (mode, ubo) in self.bloom_ubos.iter().enumerate() {
+                let p = BloomParams { mode: mode as u32, factor: bloom_factor(t.width), hold_valid: u32::from(self.hold_valid), pad: 0 };
+                self.queue.write_buffer(ubo, 0, bytemuck::bytes_of(&p));
+            }
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("bloom"), timestamp_writes: None });
+            pass.set_pipeline(&self.pipelines.bloom);
+            for bg in &t.bloom_bg {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(t.bloom_size.0.div_ceil(8), t.bloom_size.1.div_ceil(8), 1);
+            }
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("display"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

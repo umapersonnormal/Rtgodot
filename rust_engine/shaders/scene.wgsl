@@ -59,6 +59,8 @@ struct LightEntry {
 const MAT_FLAG_TWO_SIDED_EMISSION: u32 = 1u;
 const MAT_FLAG_HAS_MEDIUM: u32 = 2u;
 const MAT_FLAG_CHECKER: u32 = 4u;
+const MAT_FLAG_FACADE: u32 = 8u;
+const MAT_FLAG_WET: u32 = 16u;
 
 @group(0) @binding(1) var<storage, read> vertices: array<Vertex>;
 @group(0) @binding(2) var<storage, read> triangles: array<vec4u>; // mesh-local vertex indices, w = material slot
@@ -320,7 +322,13 @@ fn trace_scene(o: vec3f, d: vec3f, tmax: f32, any_hit: bool) -> Hit {
 }
 
 fn trace_closest(o: vec3f, d: vec3f, tmax: f32) -> Hit {
-    return trace_scene(o, d, tmax, false);
+    // The ocean (analytic, ocean.wgsl) first: it bounds the BVH search.
+    let t_ocean = ocean_intersect(o, d, tmax);
+    var hit = trace_scene(o, d, select(tmax, t_ocean, t_ocean > 0.0), false);
+    if (hit.inst == NO_HIT && t_ocean > 0.0) {
+        hit = Hit(t_ocean, OCEAN_INST, 0u, (o + d * t_ocean).xz);
+    }
+    return hit;
 }
 
 fn trace_occluded(o: vec3f, d: vec3f, tmax: f32) -> bool {
@@ -336,9 +344,13 @@ struct SurfaceInfo {
     uv: vec2f,
     material: u32,
     front: bool, // ray arrives from the side the normals point to
+    is_ocean: bool,
 }
 
 fn surface_from_hit(rd: vec3f, hit: Hit) -> SurfaceInfo {
+    if (hit.inst == OCEAN_INST) {
+        return ocean_surface(rd, hit);
+    }
     let inst = instances[hit.inst];
     let tri = triangles[hit.prim];
     let vi = tri.xyz + vec3u(inst.info.w);

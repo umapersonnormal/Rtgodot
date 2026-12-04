@@ -56,7 +56,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            scene: SceneKind::Gallery,
+            scene: SceneKind::NightBeach,
             hdri: None,
             settings: RenderSettings::default(),
             fixed_resolution: None,
@@ -148,9 +148,13 @@ pub fn run_with_event_loop(event_loop: EventLoop<()>, config: AppConfig) -> Resu
     touch.always_visible = config.mobile;
     touch.show_vertical_buttons = !controller.walk;
     let mut app = App {
-        settings: config.settings.clone(),
+        settings: {
+            let mut s = config.settings.clone();
+            config.scene.tune(&mut s);
+            s
+        },
         four_k: config.fixed_resolution.is_some(),
-        animations: config.animations,
+        animations: config.animations || scene.ocean().is_some(),
         idle: false,
         woke: false,
         config,
@@ -381,6 +385,33 @@ impl App {
         }
     }
 
+    /// Replaces the scene (menu); keeps the user's image options.
+    fn load_scene(&mut self, kind: SceneKind) {
+        match build_scene(kind, None) {
+            Ok(scene) => {
+                let (w, h) = (self.settings.width, self.settings.height);
+                let mut s = self.config.settings.clone();
+                kind.tune(&mut s);
+                s.width = w;
+                s.height = h;
+                s.denoiser = self.settings.denoiser;
+                s.temporal = self.settings.temporal;
+                s.target_fps = self.settings.target_fps;
+                self.settings = s;
+                self.animations = scene.ocean().is_some();
+                self.controller.walk = kind.walkable();
+                self.touch.show_vertical_buttons = !self.controller.walk;
+                self.scene = scene;
+                self.config.scene = kind;
+                if let Some(r) = &mut self.renderer {
+                    r.cancel_bake();
+                    r.reset();
+                }
+            }
+            Err(e) => log::error!("cannot build the scene: {e}"),
+        }
+    }
+
     fn frame(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -426,6 +457,7 @@ impl App {
         let size = (gpu.config.width, gpu.config.height);
         renderer.encode_display(&mut enc, &view, size, &self.settings, &overlay);
         let mut new_scale = None;
+        let mut new_scene = None;
         if let (Some(menu), Some(window)) = (&mut self.menu, &self.window) {
             let mut model = MenuModel {
                 settings: self.settings.clone(),
@@ -435,6 +467,7 @@ impl App {
                 cache: renderer.cache_status(),
                 stats,
                 fps: self.fps,
+                scene: self.config.scene,
             };
             let actions = menu.run(window, &mut model);
             menu.paint(renderer.device(), renderer.queue(), &mut enc, &view, size);
@@ -454,6 +487,7 @@ impl App {
                     }
                     MenuAction::CancelBake => renderer.cancel_bake(),
                     MenuAction::Restart => renderer.reset(),
+                    MenuAction::Scene(k) => new_scene = Some(k),
                 }
             }
         }
@@ -462,6 +496,9 @@ impl App {
         if let Some(scale) = new_scale {
             self.config.render_scale = scale;
             self.update_resolution();
+        }
+        if let Some(kind) = new_scene {
+            self.load_scene(kind);
         }
 
         let elapsed = self.title_timer.elapsed().as_secs_f32();

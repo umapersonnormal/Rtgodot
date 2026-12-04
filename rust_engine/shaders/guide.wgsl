@@ -32,7 +32,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         }
         let si = surface_from_hit(rd, hit);
         let mat = materials[si.material];
-        let b = make_bsdf(mat, si.uv);
+        let b = make_bsdf(shade_material(si, mat), si.uv);
         if (bounce == 0u) {
             nd = vec4f(select(-si.ns, si.ns, si.front), hit.t);
         }

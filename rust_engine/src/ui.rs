@@ -12,6 +12,7 @@ use winit::event::WindowEvent;
 use winit::window::Window;
 
 use crate::renderer::{CacheStatus, RenderStats};
+use crate::scenes::SceneKind;
 use crate::settings::{BakeQuality, RenderSettings};
 
 /// What the menu shows and edits. The app copies its state in before
@@ -32,6 +33,8 @@ pub struct MenuModel {
     pub stats: RenderStats,
     /// Frames per second.
     pub fps: f32,
+    /// Current scene.
+    pub scene: SceneKind,
 }
 
 /// Something the app must do after the menu ran.
@@ -43,6 +46,8 @@ pub enum MenuAction {
     CancelBake,
     /// Restart the accumulation.
     Restart,
+    /// Load another scene.
+    Scene(SceneKind),
 }
 
 /// The menu and its egui integration (input, tessellation, wgpu painting).
@@ -175,7 +180,27 @@ impl Menu {
     }
 }
 
+fn scene_label(k: SceneKind) -> &'static str {
+    match k {
+        SceneKind::NightBeach => "Orla à noite (oceano)",
+        SceneKind::Gallery => "Galeria ao ar livre",
+        SceneKind::CornellBox => "Cornell box",
+        SceneKind::Materials => "Materiais",
+    }
+}
+
 fn menu_contents(ui: &mut egui::Ui, m: &mut MenuModel, quality: &mut BakeQuality, actions: &mut Vec<MenuAction>) {
+    ui.horizontal(|ui| {
+        ui.label("Cena:");
+        egui::ComboBox::from_id_salt("scene").selected_text(scene_label(m.scene)).show_ui(ui, |ui| {
+            for k in SceneKind::ALL {
+                if ui.selectable_label(k == m.scene, scene_label(k)).clicked() && k != m.scene {
+                    actions.push(MenuAction::Scene(k));
+                }
+            }
+        });
+    });
+    ui.separator();
     let s = &mut m.settings;
     ui.heading("Iluminação pré-calculada");
     ui.label(
@@ -246,7 +271,7 @@ fn menu_contents(ui: &mut egui::Ui, m: &mut MenuModel, quality: &mut BakeQuality
     ui.add(egui::Slider::new(&mut s.max_bounces, 1..=16).text("rebotes máximos"));
     ui.add(egui::Slider::new(&mut s.exposure_ev, -3.0..=3.0).text("exposição (EV)").step_by(0.25));
     ui.horizontal(|ui| {
-        ui.checkbox(&mut m.animations, "Animações");
+        ui.checkbox(&mut m.animations, "Animações (ondas)");
         ui.checkbox(&mut m.walk, "Andar (gravidade)");
     });
     if ui.button("Reiniciar imagem").clicked() {

@@ -120,6 +120,13 @@ pub struct RenderSettings {
     pub depth_of_field: bool,
     /// Width of the baked environment map.
     pub env_resolution: u32,
+    /// Resampled light selection for scenes with many lights (street lights):
+    /// far less noise in glossy reflections of them; lights are then reached
+    /// by light sampling only (no MIS with BSDF sampling).
+    pub many_lights: bool,
+    /// Lens glare (bloom) strength: fraction of the light spread around
+    /// (0 = off; night scenes look like a photo with ~0.03).
+    pub bloom: f32,
     /// Use the pre-computed lighting once it has been baked
     /// ([`crate::renderer::Renderer::start_bake`]).
     pub use_cache: bool,
@@ -159,6 +166,8 @@ impl Default for RenderSettings {
             depth_of_field: false,
             env_resolution: 1024,
             use_cache: true,
+            bloom: 0.0,
+            many_lights: false,
         }
     }
 }
@@ -195,7 +204,7 @@ impl RenderSettings {
     }
 
     /// Fields that change the image (a change restarts the accumulation).
-    pub(crate) fn image_key(&self) -> [u32; 13] {
+    pub(crate) fn image_key(&self) -> [u32; 14] {
         [
             self.width,
             self.height,
@@ -210,6 +219,7 @@ impl RenderSettings {
             self.noise_threshold.to_bits(),
             self.adaptive_min_samples,
             u32::from(self.temporal),
+            u32::from(self.many_lights),
         ]
     }
 }

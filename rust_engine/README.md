@@ -25,14 +25,15 @@ escrito em WGSL (compute shaders via [`wgpu`](https://wgpu.rs)).
 1. [O que foi portado do Godot](#o-que-foi-portado-do-godot)
 2. [Requisitos e execução](#requisitos-e-execução)
 3. [Controles (computador e celular)](#controles-computador-e-celular)
-4. [Renderização em 4K](#renderização-em-4k)
-5. [Otimizações sem perda de qualidade](#otimizações-sem-perda-de-qualidade)
-6. [Arquitetura](#arquitetura)
-7. [Requisitos do Rust atendidos](#requisitos-do-rust-atendidos)
-8. [Testes](#testes)
-9. [Android](#android)
-10. [Licenças](#licenças)
-11. [Limitações](#limitações)
+4. [Cena "Orla à noite" e o oceano](#cena-orla-à-noite-e-o-oceano)
+5. [Renderização em 4K](#renderização-em-4k)
+6. [Otimizações sem perda de qualidade](#otimizações-sem-perda-de-qualidade)
+7. [Arquitetura](#arquitetura)
+8. [Requisitos do Rust atendidos](#requisitos-do-rust-atendidos)
+9. [Testes](#testes)
+10. [Android](#android)
+11. [Licenças](#licenças)
+12. [Limitações](#limitações)
 
 ---
 
@@ -67,7 +68,8 @@ amostragem adaptativa por limiar de ruído, reprojeção temporal e o *denoiser*
 
 ```bash
 cd rust_engine
-cargo run --release                          # galeria ao ar livre, andando
+cargo run --release                          # orla à noite com oceano, andando
+cargo run --release -- --scene gallery       # galeria ao ar livre
 cargo run --release -- --scene cornell       # Cornell box
 cargo run --release -- --scene materials     # grade de materiais
 cargo run --release -- --4k                  # resolução interna 3840x2160
@@ -112,6 +114,63 @@ cargo run --release -- --render galeria_4k.png --scene gallery --4k --spp 1024 -
 
 A lógica de entrada (`src/input.rs`) não depende da janela e tem testes
 unitários; `src/app.rs` só traduz eventos do `winit` para ela.
+
+## Cena "Orla à noite" e o oceano
+
+A cena inicial (`--scene beach`, ou **Cena** no menu) recria uma orla à noite
+vista de um píer, a partir de uma foto: uma baía curva, a praia e o calçadão
+com postes e palmeiras, fileiras de prédios residenciais com janelas acesas
+atrás da avenida, holofotes no lado direito e o mar escuro refletindo cada luz
+em faixas compridas. As ondas se movem e quebram na areia (desligue
+**Animações (ondas)** no menu para congelar o mar e deixar a imagem convergir).
+
+![Orla à noite, 1600×900, 128 amostras por pixel](docs/beach_night.png)
+
+Como foi feito (`src/beach.rs`, `src/ocean.rs`, `shaders/ocean.wgsl`):
+
+* **Oceano analítico.** O mar não é uma malha: é uma função de altura
+  `h(x, z, t)` traçada diretamente no shader (marcha do raio dentro da faixa
+  de altura das ondas + bisseção, normais pelas derivadas analíticas). Por isso
+  animar as ondas não exige reconstruir a BVH a cada quadro.
+* **Ondas chegando e quebrando.** Duas ondulações viajam em direção à praia;
+  conforme a profundidade diminui (o fundo sobe 1:22) elas crescem
+  (*shoaling*), ficam com cristas pontudas, inclinam para a frente e têm a
+  altura limitada a ~0,4 × profundidade (quebra por profundidade). Na zona de
+  arrebentação aparece espuma na frente e atrás das cristas, e uma lâmina de
+  água sobe e desce na areia (*swash*), com espuma na borda. A areia abaixo do
+  alcance das ondas fica mais escura e brilhante (molhada).
+* **Ondulação do vento.** 8 trens de ondas curtas com a dispersão de águas
+  profundas (ω² = g·k). Ondas menores que o pixel (no mar distante, visto quase
+  rasante, um pixel cobre metros de água) não são traçadas uma a uma: a
+  variância das suas inclinações vira rugosidade do material (como no LEAN
+  mapping / Cox–Munk). É isso que transforma cada poste numa faixa contínua de
+  reflexo, como na foto, em vez de pontos soltos.
+* **Centenas de luzes.** ~150 postes, holofotes e luzes de aviação nos
+  prédios. A escolha da luz usa amostragem por importância reamostrada (RIS,
+  Talbot et al. 2005): 8 candidatas sorteadas pela potência, fica uma com
+  probabilidade proporcional à contribuição real (BSDF × cosseno × luz). Sem
+  isso o reflexo de cada poste na água aparecia só como ruído.
+* **Fachadas procedurais.** Janelas em grade (três estilos: janelas, varandas
+  contínuas, faixas de vidro), uma fração acesa com tons quentes ou frios e
+  brilho variado, o resto vidro escuro. A luz das janelas é vista pelos raios
+  (câmera, reflexos), sem entrar na amostragem de luzes.
+* **Brilho da lente (*bloom*).** O halo em volta dos postes na foto vem da
+  lente da câmera; aqui é uma convolução de toda a imagem (sem limiar,
+  conserva a energia), com tamanho fixo em relação à largura da imagem.
+* **Mar animado sem ruído excessivo.** Quando só o mar se move, a imagem não é
+  zerada: ela é reaproveitada como num movimento de câmera, com histórico
+  curto (8 quadros), para as ondas não deixarem rastro.
+
+Testes: `calm_ocean_is_traced_at_sea_level` (mar calmo com albedo 0,5 sob céu
+branco uniforme = 0,5; medido 0,4999) e um teste da construção da cena.
+Para gerar a imagem de cima de outro ponto de vista:
+`cargo run --release --example beach_shot -- saida.png x y z yaw pitch tempo spp`.
+
+Limitações honestas: as ondas são um campo de altura, então não há a crista
+que se enrola sobre si mesma nem respingos; os prédios, a orla e a baía são
+procedurais, inspirados na foto (não é um modelo exato do lugar); andar para
+dentro do mar leva ao fundo de areia (não há nado); o céu é um gradiente sem
+nuvens.
 
 ## Renderização em 4K
 

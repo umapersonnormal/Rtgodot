@@ -74,6 +74,8 @@ pub struct SceneVersions {
     pub lights: u64,
     /// Sky changed.
     pub sky: u64,
+    /// Ocean parameters or time changed.
+    pub ocean: u64,
 }
 
 /// A complete scene.
@@ -88,6 +90,7 @@ pub struct Scene {
     pub camera: Camera,
     versions: SceneVersions,
     time: f32,
+    ocean: Option<crate::ocean::Ocean>,
 }
 
 impl Scene {
@@ -179,11 +182,28 @@ impl Scene {
         &mut self.lights[id.0]
     }
 
+    /// The animated ocean, if any.
+    #[must_use]
+    pub fn ocean(&self) -> Option<&crate::ocean::Ocean> {
+        self.ocean.as_ref()
+    }
+
+    /// Adds, changes or removes the ocean.
+    pub fn set_ocean(&mut self, ocean: Option<crate::ocean::Ocean>) {
+        self.ocean = ocean;
+        self.versions.ocean += 1;
+    }
+
     /// Advances animations by `dt` seconds. Returns true when something moved.
     pub fn update_animations(&mut self, dt: f32) -> bool {
         self.time += dt;
         let t = self.time;
         let mut moved = false;
+        if let Some(o) = &mut self.ocean {
+            o.time += dt;
+            self.versions.ocean += 1;
+            moved = true;
+        }
         for inst in &mut self.instances {
             let Some(anim) = inst.animation else { continue };
             let local = match anim {
@@ -193,7 +213,7 @@ impl Scene {
             inst.transform = inst.base_transform * local;
             moved = true;
         }
-        if moved {
+        if self.instances.iter().any(|i| i.animation.is_some()) {
             self.versions.instances += 1;
         }
         moved
@@ -202,7 +222,7 @@ impl Scene {
     /// True when at least one instance is animated.
     #[must_use]
     pub fn has_animations(&self) -> bool {
-        self.instances.iter().any(|i| i.animation.is_some())
+        self.ocean.is_some() || self.instances.iter().any(|i| i.animation.is_some())
     }
 
     /// Meshes.

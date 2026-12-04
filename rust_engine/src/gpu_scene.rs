@@ -81,13 +81,15 @@ pub struct Changes {
     pub lights: bool,
     /// Environment map.
     pub environment: bool,
+    /// Ocean parameters / time.
+    pub ocean: bool,
 }
 
 impl Changes {
     /// True when anything changed.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.geometry || self.instances || self.materials || self.lights || self.environment
+        self.geometry || self.instances || self.materials || self.lights || self.environment || self.ocean
     }
 }
 
@@ -207,6 +209,9 @@ impl PackedScene {
         if ch.instances || ch.materials || ch.environment || changed(|s| s.lights) {
             self.pack_lights(scene);
             ch.lights = true;
+        }
+        if changed(|s| s.ocean) {
+            ch.ocean = true;
         }
         self.versions = Some(v);
         ch

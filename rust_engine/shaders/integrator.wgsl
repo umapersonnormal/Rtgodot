@@ -8,6 +8,8 @@
 // inside transmissive objects.
 // =============================================================================
 
+const RIS_CANDIDATES: u32 = 8u;
+
 fn add_contribution(radiance: ptr<function, vec3f>, c_in: vec3f, depth: u32) {
     var c = c_in;
     let clamp_lum = fp.lighting.z;
@@ -50,7 +52,10 @@ fn trace_path_ex(ro_in: vec3f, rd_in: vec3f, depth0: u32, full_weight0: bool, pr
         let found = hit.inst != NO_HIT;
         let t_scene = select(RAY_TMAX, hit.t, found);
         var em = EmitterHit(-1, t_scene);
-        if (fp.counts.y > 0u) {
+        // With resampled light selection, emitters reached by BSDF rays have
+        // MIS weight 0: only camera / mirror paths need to see them (this
+        // skips a loop over every street light for most rays).
+        if (fp.counts.y > 0u && (full_weight || (fp.frame.z & FLAG_RIS) == 0u)) {
             em = intersect_emitters(ro, rd, t_scene);
         }
         let t_surf = select(t_scene, em.t, em.index >= 0);
@@ -81,7 +86,7 @@ fn trace_path_ex(ro_in: vec3f, rd_in: vec3f, depth0: u32, full_weight0: bool, pr
 
         let si = surface_from_hit(rd, hit);
         let mat = materials[si.material];
-        let bsdf = make_bsdf(mat, si.uv);
+        let bsdf = make_bsdf(shade_material(si, mat), si.uv);
         let wo_w = -rd;
 
         // ---- emission ---------------------------------------------------------------
@@ -129,7 +134,48 @@ fn trace_path_ex(ro_in: vec3f, rd_in: vec3f, depth0: u32, full_weight0: bool, pr
         }
 
         // ---- next event estimation ------------------------------------------------
-        if (use_nee && bsdf_has_non_delta(bsdf)) {
+        if (use_nee && bsdf_has_non_delta(bsdf) && (fp.frame.z & FLAG_RIS) != 0u) {
+            // Resampled importance sampling (Talbot et al. 2005): draw
+            // RIS_CANDIDATES lights from the power based distribution, keep one
+            // with probability proportional to its unshadowed contribution
+            // f * cos * Li / pdf. With hundreds of street lights this finds the
+            // one in the reflection direction of a glossy surface.
+            var w_sum = 0.0;
+            var pick = no_light();
+            var pick_target = 0.0;
+            var pick_contrib = vec3f(0.0);
+            for (var c = 0u; c < RIS_CANDIDATES; c++) {
+                let cand = sample_light(si.p);
+                if (!cand.ok || cand.pdf <= 0.0 || max3(cand.li) <= 0.0) {
+                    continue;
+                }
+                let wi = to_local(frame, cand.wi);
+                if (dot(cand.wi, ng) * wi.z <= 0.0) {
+                    continue;
+                }
+                let e = bsdf_eval(bsdf, wo, wi);
+                let contrib = e.f * abs(wi.z) * cand.li;
+                let target_p = luminance(contrib);
+                if (target_p <= 0.0) {
+                    continue;
+                }
+                let w = target_p / cand.pdf;
+                w_sum += w;
+                if (rnd_pcg() * w_sum < w) {
+                    pick = cand;
+                    pick_target = target_p;
+                    pick_contrib = contrib;
+                }
+            }
+            if (pick_target > 0.0) {
+                let side_g = dot(pick.wi, ng);
+                let origin = offset_ray(si.p, select(-ng, ng, side_g > 0.0));
+                let tmax = select(pick.dist * (1.0 - 1e-4), RAY_TMAX, pick.dist >= RAY_TMAX);
+                if (!trace_occluded(origin, pick.wi, tmax)) {
+                    add_contribution(&radiance, beta * pick_contrib * (w_sum / (f32(RIS_CANDIDATES) * pick_target)), depth + 1u);
+                }
+            }
+        } else if (use_nee && bsdf_has_non_delta(bsdf)) {
             let ls = sample_light(si.p);
             if (ls.ok && ls.pdf > 0.0 && max3(ls.li) > 0.0) {
                 let wi = to_local(frame, ls.wi);
