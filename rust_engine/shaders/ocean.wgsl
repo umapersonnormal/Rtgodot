@@ -86,9 +86,12 @@ fn ocean_eval(xz: vec2f, with_foam: bool) -> OceanSample {
     let dir2 = normalize(vec2f(0.38, 0.92));
     let s2 = dot(vec2f(xz.x, d), dir2);
     let a2 = min(ocean.c.x * 0.45 * (1.0 + 0.5 * near), 0.25 * depth + 0.01);
+    // Wave groups: the amplitude of this train varies slowly along the coast
+    // and toward it, so the sea is not a regular grid of crests.
+    let group = 0.55 + 0.45 * sin(xz.x * 0.021 + d * 0.017 + 0.3 * t);
     let theta2 = k2 * s2 + w2 * t + 2.1;
-    o.h += a2 * sin(theta2);
-    o.grad += a2 * cos(theta2) * k2 * (dir2.x * vec2f(1.0, 0.0) + dir2.y * dgrad);
+    o.h += a2 * group * sin(theta2);
+    o.grad += a2 * group * cos(theta2) * k2 * (dir2.x * vec2f(1.0, 0.0) + dir2.y * dgrad);
 
     // ---- swash: the sheet of water running up and down the beach ----------------
     let swash = (0.18 + 0.22 * (0.5 + 0.5 * sin(w1 * t + 0.6 * sin(xz.x * 0.011) + 0.3 * sin(xz.x * 0.037 + 1.3) - 0.8)))
@@ -111,7 +114,7 @@ fn ocean_eval(xz: vec2f, with_foam: bool) -> OceanSample {
         let dir = vec2f(sin(ang), -cos(ang));
         let k = TWO_PI / lambda;
         let w = sqrt(GRAVITY * k);
-        let lod = 1.0 - smoothstep(lambda * 0.35, lambda * 1.0, footprint);
+        let lod = 1.0 - smoothstep(lambda * 1.0, lambda * 3.0, footprint);
         let full = ocean.c.z * lambda * 0.25 * calm;
         let amp = full * lod;
         // Faded waves still tilt the facets: their slope variance becomes

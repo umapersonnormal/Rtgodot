@@ -55,7 +55,7 @@ impl SceneKind {
     /// Adjusts render settings to the scene (e.g. lens glare at night).
     pub fn tune(self, settings: &mut crate::settings::RenderSettings) {
         if self == Self::NightBeach {
-            settings.bloom = 0.1;
+            settings.bloom = 0.06;
             settings.many_lights = true;
             settings.exposure_ev = -1.0;
             settings.max_bounces = settings.max_bounces.min(6);

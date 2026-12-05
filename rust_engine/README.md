@@ -96,7 +96,7 @@ cargo run --release -- --render galeria_4k.png --scene gallery --4k --spp 1024 -
 | Tonemapper / exposição | Tab / + e − |
 | Alternar 4K interno | K |
 | Captura PNG / HDR | P / H |
-| Menu (iluminação pré-calculada, opções da imagem) | F1 ou o botão **Menu** no canto superior esquerdo |
+| Menu (cenário: cidade e mar ou teste, iluminação pré-calculada, opções da imagem) | F1 ou o botão **Menu** no canto superior esquerdo |
 | Animações da cena | M |
 | Tela cheia | F11 |
 
@@ -117,14 +117,29 @@ unitários; `src/app.rs` só traduz eventos do `winit` para ela.
 
 ## Cena "Orla à noite" e o oceano
 
-A cena inicial (`--scene beach`, ou **Cena** no menu) recria uma orla à noite
-vista de um píer, a partir de uma foto: uma baía curva, a praia e o calçadão
-com postes e palmeiras, fileiras de prédios residenciais com janelas acesas
-atrás da avenida, holofotes no lado direito e o mar escuro refletindo cada luz
-em faixas compridas. As ondas se movem e quebram na areia (desligue
+A cena inicial (`--scene beach`) é uma réplica de uma foto noturna de uma
+orla tirada de um píer. No menu, em **Cenário**, dois botões alternam entre
+**Cidade e mar** (esta cena) e **Cenário de teste** (a galeria com esferas e
+materiais); Cornell box e grade de materiais ficam em "Outros testes".
+
+A foto (2000×1125) foi medida pixel a pixel e a cena usa a mesma câmera: cada
+prédio, os postes mais brilhantes do centro, os dois holofotes, as árvores
+iluminadas e as palmeiras são colocados onde o raio que passa pelo seu pixel
+encontra a orla, com a altura que faz o topo cair na linha medida
+(`photo_towers()` em `src/beach.rs` lista as 22 torres, da esquerda para a
+direita). O que foi reproduzido: a vista oblíqua de uma baía (orla perto à
+direita, sumindo à esquerda, onde só restam luzinhas distantes); torres de 20 a
+35 andares, escuras com janelas quentes acesas, algumas com varandas acesas em
+faixas, uma com a escada iluminada em faixa vertical, torres com o topo aceso,
+um prédio baixo branco com letreiro vertical rosa e a torre larga da direita
+cheia de janelas; postes amarelados em postes altos, um grupo mais forte no
+centro, dois holofotes brancos à direita, árvores verdes iluminadas no
+centro, palmeiras em silhueta à direita; nuvens escuras amarronzadas
+iluminadas pela cidade; mar escuro e picado com reflexos partidos embaixo de
+cada luz e pequenas ondas quebrando na areia. As ondas se movem e quebram na areia (desligue
 **Animações (ondas)** no menu para congelar o mar e deixar a imagem convergir).
 
-![Orla à noite, 1600×900, 128 amostras por pixel](docs/beach_night.png)
+![Réplica da foto: orla à noite, 1600×900, 128 amostras por pixel](docs/beach_night.png)
 
 Como foi feito (`src/beach.rs`, `src/ocean.rs`, `shaders/ocean.wgsl`):
 
@@ -166,11 +181,14 @@ branco uniforme = 0,5; medido 0,4999) e um teste da construção da cena.
 Para gerar a imagem de cima de outro ponto de vista:
 `cargo run --release --example beach_shot -- saida.png x y z yaw pitch tempo spp`.
 
-Limitações honestas: as ondas são um campo de altura, então não há a crista
-que se enrola sobre si mesma nem respingos; os prédios, a orla e a baía são
-procedurais, inspirados na foto (não é um modelo exato do lugar); andar para
-dentro do mar leva ao fundo de areia (não há nado); o céu é um gradiente sem
-nuvens.
+Limitações honestas: as posições, alturas e larguras vêm da foto, mas a
+profundidade de cada prédio (quão atrás da orla ele está) e o lado que não
+aparece foram estimados; as fachadas são grades de janelas procedurais, não os
+desenhos reais de cada prédio (por exemplo, o padrão irregular de uma das
+torres do centro não foi copiado); a câmera do celular tem ruído, nitidez e
+tons próprios que não foram imitados; as ondas são um campo de altura, sem a
+crista que se enrola nem respingos; andar para dentro do mar leva ao fundo
+de areia.
 
 ## Renderização em 4K
 

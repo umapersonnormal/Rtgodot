@@ -290,3 +290,22 @@ fn calm_ocean_is_traced_at_sea_level() {
     let Some(c) = centre_mean(&scene, &settings(32, 256), 12) else { return };
     assert_close(c, Vec3::splat(0.5), 0.005);
 }
+
+#[test]
+fn switching_scenes_rebuilds_everything() {
+    // The menu swaps scenes on the same renderer: the second scene must not
+    // reuse the first one's meshes (here it has fewer of them).
+    use luz::scenes::SceneKind;
+    let Some(r) = renderer() else { return };
+    let s = settings(32, 2);
+    let opts = OfflineOptions { batch: 2, verbose: false, ..OfflineOptions::default() };
+    let mut r = Some(r);
+    for kind in [SceneKind::Gallery, SceneKind::CornellBox, SceneKind::NightBeach, SceneKind::Gallery] {
+        let scene = kind.build().unwrap();
+        let out = headless::render(&scene, &s, &opts, r.take()).unwrap();
+        assert_eq!(out.stats.triangles, scene.triangle_count(), "{}", kind.name());
+        let (_, _, px) = out.renderer.read_hdr().unwrap();
+        assert!(px.iter().flatten().all(|v| v.is_finite()), "{}", kind.name());
+        r = Some(out.renderer);
+    }
+}

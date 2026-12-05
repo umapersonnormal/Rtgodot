@@ -182,18 +182,30 @@ impl Menu {
 
 fn scene_label(k: SceneKind) -> &'static str {
     match k {
-        SceneKind::NightBeach => "Orla à noite (oceano)",
-        SceneKind::Gallery => "Galeria ao ar livre",
+        SceneKind::NightBeach => "Cidade e mar",
+        SceneKind::Gallery => "Cenário de teste",
         SceneKind::CornellBox => "Cornell box",
         SceneKind::Materials => "Materiais",
     }
 }
 
 fn menu_contents(ui: &mut egui::Ui, m: &mut MenuModel, quality: &mut BakeQuality, actions: &mut Vec<MenuAction>) {
+    // Scene switch: the city and sea replica or the test scene, side by side.
+    ui.heading("Cenário");
     ui.horizontal(|ui| {
-        ui.label("Cena:");
-        egui::ComboBox::from_id_salt("scene").selected_text(scene_label(m.scene)).show_ui(ui, |ui| {
-            for k in SceneKind::ALL {
+        for (kind, label) in [(SceneKind::NightBeach, "Cidade e mar"), (SceneKind::Gallery, "Cenário de teste")] {
+            let button = egui::Button::selectable(m.scene == kind, label).min_size(egui::vec2(150.0, 40.0));
+            if ui.add(button).clicked() && m.scene != kind {
+                actions.push(MenuAction::Scene(kind));
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Outros testes:");
+        let others = [SceneKind::CornellBox, SceneKind::Materials];
+        let current = if others.contains(&m.scene) { scene_label(m.scene) } else { "—" };
+        egui::ComboBox::from_id_salt("scene").selected_text(current).show_ui(ui, |ui| {
+            for k in others {
                 if ui.selectable_label(k == m.scene, scene_label(k)).clicked() && k != m.scene {
                     actions.push(MenuAction::Scene(k));
                 }

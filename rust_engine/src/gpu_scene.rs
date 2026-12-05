@@ -132,6 +132,7 @@ pub struct PackedScene {
     meshes: Vec<MeshRange>,
     instance_source: Vec<usize>,
     versions: Option<SceneVersions>,
+    scene_uid: u64,
 }
 
 impl Default for PackedScene {
@@ -156,6 +157,7 @@ impl Default for PackedScene {
             meshes: Vec::new(),
             instance_source: Vec::new(),
             versions: None,
+            scene_uid: 0,
         }
     }
 }
@@ -183,6 +185,10 @@ impl PackedScene {
 
     /// Brings the packed data up to date with `scene` and reports what changed.
     pub fn update(&mut self, scene: &Scene) -> Changes {
+        if self.scene_uid != scene.uid() {
+            // Another scene: nothing packed so far can be reused.
+            *self = Self { env_resolution: self.env_resolution, scene_uid: scene.uid(), ..Self::default() };
+        }
         let v = scene.versions();
         let old = self.versions;
         let mut ch = Changes::default();

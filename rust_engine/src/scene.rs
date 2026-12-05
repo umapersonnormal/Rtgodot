@@ -91,13 +91,22 @@ pub struct Scene {
     versions: SceneVersions,
     time: f32,
     ocean: Option<crate::ocean::Ocean>,
+    /// Identity of this scene (the renderer rebuilds everything for another one).
+    uid: u64,
 }
 
 impl Scene {
     /// Empty scene.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self { uid: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Self::default() }
+    }
+
+    /// Identity of the scene: different for every [`Scene::new`] (clones share it).
+    #[must_use]
+    pub fn uid(&self) -> u64 {
+        self.uid
     }
 
     /// Adds a mesh.
